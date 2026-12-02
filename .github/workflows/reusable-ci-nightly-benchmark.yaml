@@ -12,7 +12,7 @@ on:
         description: 'llm-d-lens Git revision used by the Lens deployment path'
         required: false
         type: string
-        default: '46bf6497ffa4eb39ac38e9026cdd0b046ae92896'
+        default: '684ca23d4d29ebc460552312266721d4f4838a05'
       scenario_dir:
         description: 'Directory housing the scenarios'
         required: false
@@ -299,8 +299,8 @@ on:
 #    branches:
 #      - main
 
-  schedule:
-    - cron: '0 0 * * *'  # Daily at midnight UTC
+#  schedule:
+#    - cron: '0 0 * * *'  # Daily at midnight UTC
 
 jobs:
   ensure-nightly-build-image:
@@ -1266,7 +1266,11 @@ jobs:
             if eval "$LLMDBENCH_CMD"; then
               if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "$LLMDBENCH_IS_DRY_RUN" != "true" ]]; then
                 llmd -o json status "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" > "$RUNNER_TEMP/lens-status.json"
-                endpoint=$(jq -er '.endpoints[0]' "$RUNNER_TEMP/lens-status.json")
+                if ! endpoint=$(jq -er '.inferenceEndpoint.url | strings | select(length > 0)' "$RUNNER_TEMP/lens-status.json"); then
+                  echo "::error::Lens did not identify a unique inference endpoint"
+                  jq '{endpointFindings, endpointDetails}' "$RUNNER_TEMP/lens-status.json" >&2
+                  exit 1
+                fi
                 echo "LLMDBENCH_EXTRA_RUN_OPERATION_CMD=$LLMDBENCH_EXTRA_RUN_OPERATION_CMD --endpoint-url $endpoint" >> "$GITHUB_ENV"
               fi
               exit 0
@@ -1413,10 +1417,10 @@ jobs:
             echo '- llmdv skipped: remaining job budget is unknown.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # 20 prepare + 16 verify + 5 recover + 5 upload + 20 existing cleanup.
-          if (( $(date +%s) - LLMDV_JOB_STARTED_AT >= (240 - 66) * 60 )); then
+          # 20 prepare + 16 verify + 5 recover + 20 existing cleanup.
+          if (( $(date +%s) - LLMDV_JOB_STARTED_AT >= (240 - 61) * 60 )); then
             echo '::warning::Insufficient remaining job budget; skipping llmdv'
-            echo '- llmdv skipped: reserving time for cleanup and benchmark uploads.' >> "$GITHUB_STEP_SUMMARY"
+            echo '- llmdv skipped: reserving time for cleanup.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if [[ ! "$LLMDV_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -1515,23 +1519,23 @@ jobs:
           fi
         shell: bash
 
-      - name: Upload llm-d-validate results
-        id: upload_llmdv
-        if: always() && steps.prepare_llmdv.outputs.runs_dir != ''
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.prepare_llmdv.outputs.artifact_name }}
-          path: ${{ steps.prepare_llmdv.outputs.runs_dir }}
-          if-no-files-found: warn
+#      - name: Upload llm-d-validate results
+#        id: upload_llmdv
+#        if: always() && steps.prepare_llmdv.outputs.runs_dir != ''
+#        continue-on-error: true
+#        timeout-minutes: 5
+#        uses: actions/upload-artifact@v4
+#        with:
+#          name: ${{ steps.prepare_llmdv.outputs.artifact_name }}
+#          path: ${{ steps.prepare_llmdv.outputs.runs_dir }}
+#          if-no-files-found: warn
 
-      - name: Report validation integration or upload problems
-        if: always() && (steps.prepare_llmdv.outcome == 'failure' || (steps.validate_llmdv.outcome == 'failure' && steps.validate_llmdv.outputs.verification_exit != '1') || (steps.finalize_llmdv.outcome == 'failure' && steps.finalize_llmdv.outputs.verification_exit != '1') || steps.upload_llmdv.outcome == 'failure')
+      - name: Report validation integration problems
+        if: always() && (steps.prepare_llmdv.outcome == 'failure' || (steps.validate_llmdv.outcome == 'failure' && steps.validate_llmdv.outputs.verification_exit != '1') || (steps.finalize_llmdv.outcome == 'failure' && steps.finalize_llmdv.outputs.verification_exit != '1'))
         continue-on-error: true
         run: |
-          echo '::warning::llmdv setup or artifact upload failed; this is not a guide verdict'
-          echo '- llmdv setup or artifact upload failed; see step logs. This is not a guide verdict.' >> "$GITHUB_STEP_SUMMARY"
+          echo '::warning::llmdv integration failed; this is not a guide verdict'
+          echo '- llmdv integration failed; see step logs. This is not a guide verdict.' >> "$GITHUB_STEP_SUMMARY"
         shell: bash
 
       - name: Debug info (on failure)
@@ -1545,27 +1549,24 @@ jobs:
           fi
         shell: bash
 
-      - name: Upload results to GCS
-        id: infra_upload_results_to_gcs
-        if: env.LLMDBENCH_CICD_TARGET != 'kind'
-        run: |
-          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
-            echo "Skipping data upload to bucket, due to \"dry-run\" mode activated"
-          else
-            cd "$LLMDBENCH_WORKSPACE"
-            REG_RESULTS=$(find . -name results | sed "s^/results$^^g" | cut -d '/' -f 2)
-            if [[ -n "$REG_RESULTS" && -d "$REG_RESULTS" ]]; then
-              find "$REG_RESULTS"/ -name run_metadata.yaml -exec sh -c 'echo "github_run_id: \"$2\"" >> "$1"' _ {} "${{ github.run_id }}" \;
-              echo "Uploading data from directory \"REG_RESULTS\" to \"$GCS_FULL_PATH\""
-              gcloud storage cp -r "$REG_RESULTS"/ "$GCS_FULL_PATH" || true
-              # Commenting out for now, this can be made into knob later.
-              #echo "Skipping data upload to official bucket, due to test in fork, instead uploading to igw_benchmark"
-              #gcloud storage cp -r $REG_RESULTS/ gs://igw-e2e-benchmark-results/tpu/$LLMDBENCH_CICD_SCENARIO || true
-            else
-              echo "### No benchmark results directory found to upload"
-            fi
-          fi
-        shell: bash
+#      - name: Upload results to GCS
+#        id: infra_upload_results_to_gcs
+#        if: env.LLMDBENCH_CICD_TARGET != 'kind'
+#        run: |
+#          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+#            echo "Skipping data upload to bucket, due to \"dry-run\" mode activated"
+#          else
+#            cd "$LLMDBENCH_WORKSPACE"
+#            REG_RESULTS=$(find . -name results | sed "s^/results$^^g" | cut -d '/' -f 2)
+#            if [[ -n "$REG_RESULTS" && -d "$REG_RESULTS" ]]; then
+#              find "$REG_RESULTS"/ -name run_metadata.yaml -exec sh -c 'echo "github_run_id: \"$2\"" >> "$1"' _ {} "${{ github.run_id }}" \;
+#              echo "Uploading data from directory \"REG_RESULTS\" to \"$GCS_FULL_PATH\""
+#              gcloud storage cp -r "$REG_RESULTS"/ "$GCS_FULL_PATH" || true
+#            else
+#              echo "### No benchmark results directory found to upload"
+#            fi
+#          fi
+#        shell: bash
 
       - name: Block waiting for Standalone baseline
         id: infra_block_waiting_for_standalone_baseline
@@ -1598,8 +1599,7 @@ jobs:
           exit 1
         shell: bash
 
-      # Gate after existing cleanup and benchmark uploads so a validation failure
-      # cannot suppress those steps. Collection/upload failure cannot erase a verdict.
+      # Gate after cleanup so a validation failure cannot suppress it.
       - name: Gate on the recorded validation verdict
         id: gate_llmdv
         if: always() && inputs.llmdv_blocking == 'true' && (steps.validate_llmdv.outputs.verification_exit == '1' || steps.finalize_llmdv.outputs.verification_exit == '1')
@@ -1646,7 +1646,6 @@ jobs:
                [ "${{ steps.infra_label_node_for_simulated_accelerators.outcome }}" = "failure" ] || \
                [ "${{ steps.infra_handle_namesace_and_secret.outcome }}" = "failure" ] || \
                [ "${{ steps.infra_model_download.outcome }}" = "failure" ] || \
-               [ "${{ steps.infra_upload_results_to_gcs.outcome }}" = "failure" ] || \
                [ "${{ steps.infra_block_waiting_for_standalone_baseline.outcome }}" = "failure" ]; then
             CATEGORY="infra"
           elif [ "${{ steps.prepare_checkout_code.outcome }}" = "failure" ] || \
