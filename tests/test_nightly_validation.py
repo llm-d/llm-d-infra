@@ -41,6 +41,115 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(inputs["llmdv_version"]["default"], "")
         self.assertEqual(inputs["llmdv_blocking"]["default"], "false")
 
+    def test_pilot_does_not_publish(self):
+        self.assertEqual(set(WORKFLOW[True]), {"workflow_call"})
+        self.assertNotIn("upload_llmdv", STEPS)
+        self.assertNotIn("infra_upload_results_to_gcs", STEPS)
+        for job in WORKFLOW["jobs"].values():
+            for step in job.get("steps", []):
+                self.assertNotIn("actions/upload-artifact", step.get("uses", ""))
+                self.assertNotIn("gcloud storage cp", step.get("run", ""))
+
+    def test_xpu_workflow_name_selects_xpu_runner(self):
+        steps = WORKFLOW["jobs"]["ensure-nightly-build-image"]["steps"]
+        routing = {step.get("id"): step for step in steps}
+        script = render(routing["prepare_set_cluster_provider"]["run"], {
+            "github.workflow": "Nightly - Optimized Baseline E2E (Intel XPU)",
+            "inputs.standup_scenario": "optimized-baseline",
+        })
+        script += routing["prepare_set_runs_on"]["run"]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            subprocess.run(["bash", "-e", "-c", script], check=True, env={
+                **os.environ,
+                "GITHUB_OUTPUT": str(output),
+                "GITHUB_ENV": str(Path(directory) / "env"),
+            })
+            self.assertEqual(output.read_text().splitlines(), ['cluster_type=xpu', 'runners=["xpu"]'])
+
+    def test_lens_xpu_plan_and_live_lifecycle(self):
+        setup = STEPS["prereqs_setup_extrac_cli_parms_llmdbenchmark"]["run"]
+        standup = STEPS["guide_standup"]["run"]
+        self.assertNotIn("if", STEPS["benchmark_run"])
+        benchmark_run = render(STEPS["benchmark_run"]["run"], {
+            "inputs.standup_method": "kustomize",
+        })
+        teardown = render(STEPS["guide_teardown_again"]["run"], {
+            "steps.guide_standup.outcome": "success",
+        })
+        mocks = r'''
+llmdbenchmark() {
+    if [[ "$1" == --version ]]; then
+        echo llmdbenchmark:0.8.0
+    elif [[ "$1" == --spec ]]; then
+        printf 'llmdbenchmark %s\n' "$*" >> "$CALLS"
+    fi
+}
+kubectl() { :; }
+llmd() {
+  printf '%s\n' "$*" >> "$CALLS"
+  if [[ "$1" == -o ]]; then
+    echo '{"endpoints":["http://metrics:9090"],"inferenceEndpoint":{"url":"http://router:80"}}'
+  fi
+}
+'''
+        for dry_run, verb in [
+            ("true", "plan --offline"),
+            ("false", "standup --wait --timeout 120"),
+        ]:
+            with self.subTest(dry_run=dry_run), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                github_env = path / "env"
+                calls = path / "calls"
+                command_log = path / "commands"
+                command_log.touch()
+                env = {
+                    **os.environ,
+                    "GITHUB_ENV": str(github_env),
+                    "RUNNER_TEMP": directory,
+                    "CALLS": str(calls),
+                    "LLMDBENCH_CICD_BENCHMARK_PATH": directory,
+                    "LLMDBENCH_CICD_CMD_LOG": str(command_log),
+                    "LLMDBENCH_CICD_TARGET": "xpu",
+                    "LLMDBENCH_CICD_DEPLOYMENT_TOOL": "lens",
+                    "LLMDBENCH_IS_DRY_RUN": dry_run,
+                    "LLMDBENCH_CICD_METHOD": "kustomize",
+                    "LLMDBENCH_CICD_SCENARIO_DIR": "guides",
+                    "LLMDBENCH_CICD_SCENARIO": "optimized-baseline",
+                    "LLMDBENCH_CICD_REPO_PATH": directory,
+                    "LLMDBENCH_CICD_INFRA_PROVIDER": "",
+                    "LLMDBENCH_CICD_ACCELERATOR": "xpu",
+                    "LLMDBENCH_CICD_BACKEND": "vllm",
+                    "LLMDBENCH_CICD_DETECTED_MODEL": "Qwen/Qwen3-0.6B",
+                    "LLMDBENCH_CICD_KUSTOMIZE_STANDUP_TIMEOUT": "120",
+                    "LLMDBENCH_CICD_STANDUP_ATTEMPTS": "1",
+                    "LLMDBENCH_CICD_NS": "smoke",
+                    "LLMDBENCH_CICD_R": "pilot",
+                    "LLMDBENCH_CICD_CLEANUP": "true",
+                }
+                for script in (setup, standup, benchmark_run, teardown):
+                    subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", mocks + script],
+                        env=env, check=True, capture_output=True, text=True,
+                    )
+                    env.update(line.split("=", 1) for line in github_env.read_text().splitlines())
+                invocations = calls.read_text().splitlines()
+                self.assertTrue(invocations[0].startswith(f"{verb} guides/optimized-baseline "))
+                self.assertIn("--var INFRA_PROVIDER=base", invocations[0])
+                self.assertIn("--skip-admin-parts", invocations[0])
+                if dry_run == "true":
+                    self.assertEqual(len(invocations), 2)
+                    self.assertIn("--dry-run", invocations[1].split())
+                    self.assertIn("run", invocations[1].split())
+                    self.assertNotIn("--endpoint-url", invocations[1])
+                else:
+                    self.assertEqual(len(invocations), 5)
+                    self.assertEqual(invocations[1], "-o json status pilot --namespace smoke")
+                    self.assertIn(" run ", invocations[2])
+                    self.assertIn("--endpoint-url http://router:80", invocations[2])
+                    self.assertEqual(invocations[3], "teardown pilot --namespace smoke --yes")
+                    self.assertIn(" teardown ", invocations[4])
+
     def test_start_guards(self):
         values = {
             "steps.guide_standup.outcome": "success",
@@ -60,63 +169,51 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertFalse(expression(condition, {**values, key: value}))
 
-    def test_only_recorded_failure_gates_regardless_of_upload(self):
+    def test_only_recorded_failure_gates(self):
         condition = STEPS["gate_llmdv"]["if"]
         for blocking in ("true", "false"):
             for code in ("", "0", "1", "2", "3", "4", "5", "6"):
-                for upload in ("success", "failure"):
-                    with self.subTest(blocking=blocking, code=code, upload=upload):
-                        values = {
-                            "inputs.llmdv_blocking": blocking,
-                            "steps.validate_llmdv.outputs.verification_exit": code,
-                            "steps.upload_llmdv.outcome": upload,
-                        }
-                        self.assertEqual(
-                            expression(condition, values),
-                            blocking == "true" and code == "1",
-                        )
+                with self.subTest(blocking=blocking, code=code):
+                    values = {
+                        "inputs.llmdv_blocking": blocking,
+                        "steps.validate_llmdv.outputs.verification_exit": code,
+                    }
+                    self.assertEqual(
+                        expression(condition, values),
+                        blocking == "true" and code == "1",
+                    )
         self.assertEqual(
             subprocess.run(["bash", "-e", "-c", STEPS["gate_llmdv"]["run"]]).returncode,
             1,
         )
 
-    def test_order_and_tolerated_delivery(self):
+    def test_order_and_tolerated_validation_errors(self):
         order = list(STEPS)
         self.assertLess(order.index("benchmark_run"), order.index("prepare_llmdv"))
         self.assertLess(
             order.index("prepare_llmdv"), order.index("guide_teardown_again")
         )
         self.assertLess(
-            order.index("infra_upload_results_to_gcs"), order.index("gate_llmdv")
+            order.index("guide_teardown_again"), order.index("gate_llmdv")
         )
         self.assertLess(order.index("gate_llmdv"), order.index("detect_failure"))
         self.assertLess(order.index("finalize_llmdv"), order.index("guide_teardown_again"))
-        self.assertLess(order.index("guide_teardown_again"), order.index("upload_llmdv"))
         self.assertEqual(STEPS["guide_teardown_again"]["if"], "always()")
         for name in (
             "prepare_llmdv",
             "validate_llmdv",
             "finalize_llmdv",
-            "upload_llmdv",
         ):
             self.assertTrue(STEPS[name]["continue-on-error"])
             self.assertGreater(STEPS[name]["timeout-minutes"], 0)
-        self.assertTrue(
-            expression(
-                STEPS["upload_llmdv"]["if"],
-                {"steps.prepare_llmdv.outputs.runs_dir": "/tmp/partial"},
-                cancelled=True,
-            )
-        )
-        self.assertFalse(expression(STEPS["upload_llmdv"]["if"], {}))
 
     def test_warnings_distinguish_setup_from_verdict(self):
         step = next(
             s
             for s in WORKFLOW["jobs"]["benchmark"]["steps"]
-            if s["name"] == "Report validation integration or upload problems"
+            if s["name"] == "Report validation integration problems"
         )
-        for code, upload, expected in [
+        for code, setup, expected in [
             ("", "success", True),
             ("1", "success", False),
             ("1", "failure", True),
@@ -124,7 +221,7 @@ class WorkflowTests(unittest.TestCase):
             values = {
                 "steps.validate_llmdv.outcome": "failure",
                 "steps.validate_llmdv.outputs.verification_exit": code,
-                "steps.upload_llmdv.outcome": upload,
+                "steps.prepare_llmdv.outcome": setup,
             }
             self.assertEqual(expression(step["if"], values), expected)
         self.assertTrue(step["continue-on-error"])
@@ -162,7 +259,6 @@ class WorkflowTests(unittest.TestCase):
                     "prepare_llmdv",
                     "validate_llmdv",
                     "finalize_llmdv",
-                    "upload_llmdv",
                 )
             )
             + 20
