@@ -1,0 +1,1671 @@
+name: CI - Generic Nightly Run Benchmark
+
+on:
+  workflow_call:
+    inputs:
+      test_only:
+        description: 'Run a manually dispatched test without publishing results'
+        required: true
+        type: boolean
+      deployment_tool:
+        description: 'Deployment lifecycle CLI (llmdbenchmark or lens)'
+        required: false
+        type: string
+        default: llmdbenchmark
+      lens_ref:
+        description: 'llm-d-lens Git revision used by the Lens deployment path'
+        required: false
+        type: string
+        default: '684ca23d4d29ebc460552312266721d4f4838a05'
+      scenario_dir:
+        description: 'Directory housing the scenarios'
+        required: false
+        type: 'string'
+        default: 'cicd'
+      standup_method:
+        description: 'Standup method to be used ("standalone","fma","modelservice","kustomize")'
+        required: false
+        type: 'string'
+        default: 'standalone'
+      standup_scenario:
+        description: 'Cluster provider targeted ("ocp","gke","cks")'
+        required: false
+        type: 'string'
+        default: 'kind'
+      decode_pods:
+        description: 'Number of decode (vllm "standalone") pods (default "auto", means what was configured on the scenario)'
+        required: false
+        type: 'string'
+        default: 'auto'
+      prefill_pods:
+        description: 'Number of prefill pods (default "auto", means what was configured on the scenario)'
+        required: false
+        type: 'string'
+        default: 'auto'
+      accelerator_type:
+        description: 'Type of accelerator (gpu, cpu, sim, amd, xpu, tpu/v5p, tpu/v6, tpu/v7) (ONLY VALID FOR "kustomize" standup method)'
+        required: false
+        type: 'string'
+        default: 'gpu'
+      backend_type:
+        description: 'Type of backend (vllm, sglang) (ONLY VALID FOR "kustomize" standup method)'
+        required: false
+        type: 'string'
+        default: 'vllm'
+      infra_provider:
+        description: 'Target cloud provider (ONLY VALID FOR "kustomize" standup method)'
+        required: false
+        type: 'string'
+        default: 'base'
+      offloading_target:
+        description: 'Which component should be used to house offloaded blocks ("cpu","memory", default is "")'
+        required: false
+        type: 'string'
+        default: ''
+      connector:
+        description: 'Accelerator offloading connector (ONLY VALID FOR "kustomize" standup method)'
+        required: false
+        type: 'string'
+        default: ''
+      cluster_name:
+        description: 'Name of the cluster to be used (ONLY USED BY "GKE" provider, default is "llm-d-e2e-us-east5")'
+        type: 'string'
+        default: 'llm-d-e2e-us-east5'
+      cluster_zone:
+        description: 'Zone where the cluster to be used is located (ONLY USED BY "GKE" provider, default is "us-east5")'
+        type: 'string'
+        default: 'us-east5'
+      cluster_namespace:
+        description: 'Cluster namespace'
+        required: false
+        type: 'string'
+        default: 'llmdbenchcicd'
+      helm_release:
+        description: 'Helm release name (for modelservice)'
+        required: false
+        type: 'string'
+        default: 'lmdbenchcicdr'
+      workspace_dir:
+        description: 'Workspace directory'
+        required: false
+        type: 'string'
+        default: '/tmp/llmdbenchcicd'
+      bucket_project:
+        description: 'Project associated to the object storage bucket'
+        required: false
+        type: 'string'
+        default: 'llm-d-scale'
+      bucket_provider:
+        description: 'Type (provider of) the bucket'
+        required: false
+        type: 'string'
+        default: 'none'
+      bucket_path:
+        description: 'Path to object storage bucket'
+        required: false
+        type: 'string'
+        default: 'llm-d-benchmarks/regressions'
+      gateway_class:
+        description: 'Class of gateway used ("istio", "agentgateway", "epponly" (aka "standalone"), "none")'
+        required: false
+        type: 'string'
+        default: 'epponly'
+      monitoring_enabled:
+        description: 'Enabled monitoring ("true", "false")'
+        required: false
+        type: 'string'
+        default: 'true'
+      # TODO(revisit): versions now come from llm-d "guides/env.sh" (sourced in the kustomize overrides step);
+      # the inputs below are unused by all known callers and are commented out until this is revisited.
+      # gateway_api_version:
+        # description: 'Gateway API version ("latest")'
+        # required: false
+        # type: 'string'
+        # default: 'latest'
+      # gaie_version:
+        # description: 'Gateway API Inference Extension ("latest")'
+        # required: false
+        # type: 'string'
+        # default: 'latest'
+      # router_release_version:
+        # description: 'Router release version ("latest")'
+        # required: false
+        # type: 'string'
+        # default: 'latest'
+      # router_standalone_chart_url:
+        # description: 'standalone router chart URL ("oci://ghcr.io/llm-d/charts/llm-d-router-standalone")'
+        # required: false
+        # type: 'string'
+        # default: 'oci://ghcr.io/llm-d/charts/llm-d-router-standalone'
+      # router_gateway_chart_url:
+        # description: 'gateway router chart URL ("oci://ghcr.io/llm-d/charts/llm-d-router-gateway")'
+        # required: false
+        # type: 'string'
+        # default: 'oci://ghcr.io/llm-d/charts/llm-d-router-gateway'
+      # router_chart_version:
+        # description: 'llm-d-router version ("v0" for latest, "v0.x.0" for a released chart)'
+        # required: false
+        # type: 'string'
+        # default: 'v0'
+      dry_run:
+        description: 'Execute workflow in "dry-run" mode ("true", "false")'
+        required: false
+        type: 'string'
+        default: 'false'
+      verbose:
+        description: 'Execute workflow in "verbose" mode ("true", "false")'
+        required: false
+        default: 'false'
+        type: 'string'
+      harness:
+        description: 'Harness to be used during "run" operation ("inference-perf", "guidellm", "inferencemax", "aiperf", "lm-eval", "priority-mix", "vllm-benchmark", "eval-containers", "nop")'
+        required: false
+        default: 'inference-perf'
+        type: 'string'
+      workload:
+        description: 'Workload profile to be used during "run" operation (check list under "workload/profiles")'
+        required: false
+        default: 'sanity_random.yaml'
+        type: 'string'
+      cleanup:
+        description: 'Cleanup the llm-d stack stood up by this workflow'
+        required: false
+        default: 'true'
+        type: 'string'
+      cluster_config:
+        description: 'Cluster-config file supplying target-cluster values (storage class, service account, runAsUser). Relative to the llm-d-benchmark checkout. Empty means the scenario values are used as-is.'
+        required: false
+        default: ''
+        type: 'string'
+      tasks:
+        description: 'Number of parallel harness tasks ("-j"). Empty means the harness default. Used by agentic eval harnesses that fan out one pod per task.'
+        required: false
+        default: ''
+        type: 'string'
+      tpu_topology:
+        description: 'GKE TPU topology (e.g. 2x4, 2x2x1)'
+        required: false
+        type: 'string'
+        default: '2x4'
+      tpu_chips:
+        description: 'Total TPU chips to request (0 for simulated)'
+        required: false
+        type: 'string'
+        default: '0'
+      tpu_wait_timeout:
+        description: 'Minutes to wait for TPU chips to become available (0 = no wait, fail immediately)'
+        required: false
+        type: 'string'
+        default: '0'
+      tpu_nodepool:
+        description: 'Target TPU node pool name (empty = do not override)'
+        required: false
+        type: 'string'
+        default: ''
+      tpu_provisioning:
+        description: 'How the TPU placeholder acquires capacity ("flex-start" (default), "spot", "any")'
+        required: false
+        type: 'string'
+        default: 'flex-start'
+      data_access_timeout:
+        description: 'Timeout in seconds for data access and harness run execution'
+        required: false
+        type: 'string'
+        default: '1200'
+      wait_timeout:
+        description: 'Timeout in seconds to wait for benchmark pods to complete'
+        required: false
+        type: 'string'
+        default: '4800'
+      pvc_bind_timeout:
+        description: 'Timeout in seconds to wait for a pvc to be bound'
+        required: false
+        type: 'string'
+        default: '1200'
+      job_timeout:
+        description: 'Timeout for the Kubernetes job itself (e.g. 2700s)'
+        required: false
+        type: 'string'
+        default: '2700s'
+      standup_timeout:
+        description: 'Timeout in seconds for standup of a new llm-d stack'
+        required: false
+        type: 'string'
+        default: '2400'
+      standup_attempts:
+        description: 'Number of attempts for the standup step before giving up'
+        required: false
+        type: 'string'
+        default: '3'
+      standup_retry_delay:
+        description: 'Delay in seconds between standup attempts'
+        required: false
+        type: 'string'
+        default: '60'
+      persistent_model:
+        description: 'Download model into a persistent storage'
+        required: false
+        default: 'false'
+        type: 'string'
+      deep_cleaning:
+        description: 'Delete everything, including namespace, during teardown'
+        required: false
+        default: 'false'
+        type: 'string'
+      admin_privileges:
+        description: 'Standup llm-d stack requiring admin privileges when interacting with the cluster'
+        required: false
+        default: 'false'
+        type: 'string'
+      matrix_type:
+        description: 'Will this workflow be part of a "nightly" (default) run or "release-X.Y.Z[rc]" run?'
+        required: false
+        default: 'nightly'
+        type: 'string'
+      llmdv_version:
+        description: 'llmdv release without v (for example 0.1.4); empty disables router smoke validation'
+        required: false
+        type: 'string'
+        default: ''
+      llmdv_profile_repository:
+        description: 'Public GitHub repository containing profile YAML and the optional overlay map'
+        required: false
+        type: 'string'
+        default: 'llm-d-incubation/llm-d-validate'
+      llmdv_profile_ref:
+        description: 'Profile branch, tag, or commit; empty uses the runtime release tag'
+        required: false
+        type: 'string'
+        default: ''
+      llmdv_profile:
+        description: 'Profile YAML path relative to the profile checkout; empty selects from its overlay map'
+        required: false
+        type: 'string'
+        default: ''
+      llmdv_blocking:
+        description: 'Fail on a recorded llmdv verification failure; setup and delivery remain non-blocking'
+        required: false
+        type: 'string'
+        default: 'false'
+      harness_resources:
+        description: 'CPU/Memory[/MemoryLimit] for the harness pod running llm-d-benchmark workloads (default 32/64Gi). Memory is the request; MemoryLimit defaults to Memory when omitted'
+        required: false
+        default: '32/64Gi'
+        type: 'string'
+    outputs:
+      failure_category:
+        description: 'Category of the first failed step (prepare, prereqs, infra, capacity, guide, benchmark, validation)'
+        value: ${{ jobs.benchmark.outputs.failure_category }}
+      matrix_type:
+        description: 'Release matrix type'
+        value: ${{ jobs.benchmark.outputs.matrix_type }}
+#  push:
+#    branches:
+#      - main
+
+#  schedule:
+#    - cron: '0 0 * * *'  # Daily at midnight UTC
+
+jobs:
+  ensure-nightly-build-image:
+    if: inputs.test_only && github.event_name == 'workflow_dispatch'
+    name: Ensure Nightly Build Image
+#    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    outputs:
+      conditional_runs_on: ${{ steps.prepare_set_runs_on.outputs.runners }}
+      cluster_provider: ${{ steps.prepare_set_cluster_provider.outputs.cluster_type }}
+
+    steps:
+      - name: Install system dependencies
+        id: prepare_install_skopeo
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo yq
+
+      - name: Ensure image is already built
+        id: prepare_ensure_benchmark_nightly_image
+        run: |
+          IMAGE="ghcr.io/llm-d/llm-d-benchmark:nightly"
+          POLL=30
+          while true; do
+            creation_date=$(skopeo inspect docker://${IMAGE} | yq -r .Created) && \
+            creation_ts=$(date -d "${creation_date}" +"%s")
+            current_ts=$(date +%s) && \
+            image_age=$((current_ts - creation_ts))
+            if [[ $image_age -gt 86400 ]]; then
+              echo "Current image \"${IMAGE}\" is too old (${image_age}s). Waiting $POLL seconds and trying again..."
+              sleep $POLL
+            else
+              echo "Current image \"${IMAGE}\" is recent enough (${image_age}s)."
+              exit 0
+            fi
+          done
+        shell: bash
+
+      - name: set cluster_type variable based on workflow and scenario name
+        id: prepare_set_cluster_provider
+        run: |
+          IS_OCP=$(echo "${{ github.workflow }}" | grep -i "ocp" || true)$(echo "${{ inputs.standup_scenario }}" | grep -i "ocp" || true)
+          if [[ -n $IS_OCP ]]; then
+            export CLUSTER_TYPE=ocp
+          fi
+          IS_GKE=$(echo "${{ github.workflow }}" | grep -i "gke" || true)$(echo "${{ inputs.standup_scenario }}" | grep -i "gke" || true)
+          if [[ -n $IS_GKE ]]; then
+            export CLUSTER_TYPE=gke
+          fi
+          IS_CKS=$(echo "${{ github.workflow }}" | grep -i "cks" || true)$(echo "${{ inputs.standup_scenario }}" | grep -i "cks" || true)
+          if [[ -n $IS_CKS ]]; then
+            export CLUSTER_TYPE=cks
+          fi
+          IS_KIND=$(echo "${{ github.workflow }}" | grep -i "kind" || true)$(echo "${{ inputs.standup_scenario }}" | grep -i "kind" || true)
+          if [[ -n $IS_KIND ]]; then
+            export CLUSTER_TYPE=kind
+          fi
+          IS_ROCM=$(echo "${{ github.workflow }}" | grep -i "rocm" || true)$(echo "${{ inputs.standup_scenario }}" | grep -i "rocm" || true)
+          if [[ -n $IS_ROCM ]]; then
+            export CLUSTER_TYPE=rocm
+          fi
+          IS_XPU=$(echo "${{ github.workflow }}" | grep -i "xpu" || true)$(echo "${{ inputs.standup_scenario }}" | grep -i "xpu" || true)
+          if [[ -n $IS_XPU ]]; then
+            export CLUSTER_TYPE=xpu
+          fi
+          echo "Cluster provider is \"$CLUSTER_TYPE\""
+          echo "cluster_type=$CLUSTER_TYPE" >> "$GITHUB_OUTPUT"
+          echo "CLUSTER_TYPE=$CLUSTER_TYPE" >> "$GITHUB_ENV"
+
+      - name: set runs-on variable based on cluster provider
+        id: prepare_set_runs_on
+        run: |
+          echo "Cluster provider is \"$CLUSTER_TYPE\""
+          if [[ "$CLUSTER_TYPE" == "ocp" ]]; then
+            echo "Targeting self-hosted runners (OpenShift)"
+            #RUNNERS_JSON_LIST='["self-hosted", "openshift", "pok-prod"]'
+            RUNNERS_JSON_LIST='["ibm"]'
+          elif [[ "$CLUSTER_TYPE" == "rocm" ]]; then
+            echo "Targeting self-hosted runners (AMD/CI)"
+            RUNNERS_JSON_LIST='["rocm"]'
+          elif [[ "$CLUSTER_TYPE" == "xpu" ]]; then
+            echo "Targeting self-hosted runners (Intel/CI)"
+            RUNNERS_JSON_LIST='["xpu"]'
+          else
+            echo "Targeting hosted runners (non-OpenShift)"
+            RUNNERS_JSON_LIST='["ubuntu-latest"]'
+          fi
+          echo "Runners list is \"$RUNNERS_JSON_LIST\""
+          echo "runners=$RUNNERS_JSON_LIST" >> "$GITHUB_OUTPUT"
+
+  skip-v7-warning:
+    name: Skip TPU v7 Run
+    runs-on: ubuntu-latest
+    if: inputs.accelerator_type == 'tpu/v7' || inputs.accelerator_type == 'tpu-v7'
+    steps:
+      - name: Print skip message
+        id: prepare_skip_tpu_v7_run
+        run: |
+          echo "::warning::TPU v7 capacity is currently not available. Skipping benchmark run."
+          echo "## TPU v7 Skipped" >> "$GITHUB_STEP_SUMMARY"
+          echo "TPU v7 capacity is currently not available. This run has been skipped." >> "$GITHUB_STEP_SUMMARY"
+
+  benchmark:
+    name: Benchmark
+    runs-on: ${{ fromJSON(needs.ensure-nightly-build-image.outputs.conditional_runs_on) }}
+#    container:
+#      image: ghcr.io/llm-d/llm-d-benchmark:nightly
+    needs: [ensure-nightly-build-image]
+    if: inputs.accelerator_type != 'tpu/v7' && inputs.accelerator_type != 'tpu-v7'
+    timeout-minutes: 240
+    outputs:
+      failure_category: ${{ steps.detect_failure.outputs.failure_category }}
+      matrix_type: ${{ steps.prereq_prepare_repositories.outputs.matrix_type }}
+    env:
+      LLMDBENCH_CICD_DEPLOYMENT_TOOL: ${{ inputs.deployment_tool }}
+      LLMDBENCH_CICD_NS: ${{ inputs.cluster_namespace || 'llmdbenchcicd' }}
+      LLMDBENCH_CICD_R: ${{ inputs.helm_release || 'standalone' }}
+      LLMDBENCH_CICD_SCENARIO_DIR: ${{ inputs.scenario_dir || 'cicd' }}
+      LLMDBENCH_CICD_SCENARIO: ${{ inputs.standup_scenario || 'kind' }}
+      LLMDBENCH_CICD_TARGET: ${{ needs.ensure-nightly-build-image.outputs.cluster_provider || 'kind' }}
+      LLMDBENCH_CICD_METHOD: ${{ inputs.standup_method || 'standalone' }}
+      LLMDBENCH_CICD_ACCELERATOR: ${{ inputs.accelerator_type || 'gpu' }}
+      LLMDBENCH_CICD_BACKEND: ${{ inputs.backend_type || 'vllm' }}
+      LLMDBENCH_CICD_INFRA_PROVIDER: ${{ inputs.infra_provider || '' }}
+      LLMDBENCH_CICD_OFFLOADING_TARGET: ${{ inputs.offloading_target || '' }}
+      LLMDBENCH_CICD_CONNECTOR: ${{ inputs.connector || '' }}
+      LLMDBENCH_CICD_CLEANUP: ${{ inputs.cleanup || 'true' }}
+      LLMDBENCH_CICD_DATA_ACCESS_TIMEOUT: ${{ inputs.data_access_timeout || '1200' }}
+      LLMDBENCH_CICD_JOB_TIMEOUT: ${{ inputs.job_timeout || '2700s' }}
+      LLMDBENCH_CICD_KUSTOMIZE_STANDUP_TIMEOUT: ${{ inputs.standup_timeout || '2400' }}
+      LLMDBENCH_CICD_MODELSERVICE_STANDUP_TIMEOUT: ${{ inputs.standup_timeout || '2400' }}
+      LLMDBENCH_CICD_STANDALONE_STANDUP_TIMEOUT: ${{ inputs.standup_timeout || '2400' }}
+      LLMDBENCH_CICD_STANDUP_ATTEMPTS: ${{ inputs.standup_attempts || '2' }}
+      LLMDBENCH_CICD_STANDUP_RETRY_DELAY: ${{ inputs.standup_retry_delay || '60' }}
+      LLMDBENCH_CICD_RUN_WAIT_TIMEOUT: ${{ inputs.wait_timeout || '3600' }}
+      LLMDBENCH_CICD_RUN_PVC_BIND_TIMEOUT: ${{ inputs.pvc_bind_timeout || '1200' }}
+      LLMDBENCH_CICD_DECODE_PODS: ${{ inputs.decode_pods || 'auto' }}
+      LLMDBENCH_CICD_PREFILL_PODS: ${{ inputs.prefill_pods || 'auto' }}
+      LLMDBENCH_WORKSPACE: ${{ inputs.workspace_dir || '/tmp/llmdbenchcicd' }}
+      LLMDBENCH_HF_TOKEN: ${{ secrets.LLMDBENCH_HF_TOKEN }}
+      HF_TOKEN: ${{ secrets.LLMDBENCH_HF_TOKEN }}
+      # TODO(revisit): version env vars commented out for now; values come from llm-d "guides/env.sh".
+      # LLMDBENCH_CICD_GATEWAY_API_VERSION: ${{ inputs.gateway_api_version || 'latest' }}
+      # LLMDBENCH_CICD_GAIE_VERSION: ${{ inputs.gaie_version || 'latest' }}
+      # LLMDBENCH_CICD_ROUTER_RELEASE_VERSION: ${{ inputs.router_release_version || 'latest' }}
+      # LLMDBENCH_CICD_ROUTER_CHART_VERSION: ${{ inputs.router_chart_version || 'v0' }}
+      # LLMDBENCH_CICD_ROUTER_STANDALONE_CHART_URL: ${{ inputs.router_standalone_chart_url || 'oci://ghcr.io/llm-d/charts/llm-d-router-standalone' }}
+      # LLMDBENCH_CICD_ROUTER_GATEWAY_CHART_URL: ${{ inputs.router_gateway_chart_url || 'oci://ghcr.io/llm-d/charts/llm-d-router-gateway' }}
+      LLMDBENCH_CICD_GATEWAY_CLASS: ${{ inputs.gateway_class || 'istio' }}
+      LLMDBENCH_IS_DRY_RUN: ${{ inputs.dry_run || 'false' }}
+      LLMDBENCH_IS_VERBOSE: ${{ inputs.verbose || 'false' }}
+      LLMDBENCH_MONITORING_ENABLED: ${{ inputs.monitoring_enabled || 'true' }}
+      LLMDBENCH_CICD_HARNESS: ${{ inputs.harness || 'inference-perf' }}
+      LLMDBENCH_CICD_WORKLOAD: ${{ inputs.workload || 'sanity_random.yaml' }}
+      LLMDBENCH_CICD_CLUSTER_CONFIG: ${{ inputs.cluster_config }}
+      LLMDBENCH_CICD_TASKS: ${{ inputs.tasks }}
+      LLMDBENCH_CICD_PRIORITY_CLASS: nightly-llm-d-cicd-critical
+      LLMDBENCH_CICD_PERSISTENT_MODEL: ${{ inputs.persistent_model || 'false' }}
+      LLMDBENCH_CICD_DEEP_CLEANING: ${{ inputs.deep_cleaning || 'false' }}
+      LLMDBENCH_CICD_ADMIN_PRIVILEGES: ${{ inputs.admin_privileges || 'false' }}
+      LLMDBENCH_CICD_MATRIX_TYPE: ${{ inputs.matrix_type || 'nightly' }}
+      LLMDBENCH_CICD_HARNESS_RESOURCES: ${{ inputs.harness_resources || '32/64Gi' }}
+      GCS_BASE_PATH: ${{ inputs.bucket_path || 'llm-d-benchmarks/regressions' }}
+      GCP_PROJECT_ID: ${{ inputs.bucket_project || 'llm-d-scale' }}
+      GKE_CLUSTER_NAME: ${{ inputs.cluster_name || 'llm-d-e2e-us-east5' }}
+      GKE_CLUSTER_ZONE: ${{ inputs.cluster_zone || 'us-east5' }}
+      CLOUDSDK_CONTAINER_USE_APPLICATION_DEFAULT_CREDENTIALS: 'true'
+      TPU_TOPOLOGY: ${{ inputs.tpu_topology || '2x4' }}
+      TPU_CHIPS: ${{ inputs.tpu_chips || '0' }}
+      TPU_NODEPOOL: ${{ inputs.tpu_nodepool || '' }}
+      TPU_PROVISIONING: ${{ inputs.tpu_provisioning || 'flex-start' }}
+
+    steps:
+      - name: Record the job start for validation budgeting
+        id: llmdv_clock
+        if: inputs.llmdv_version != ''
+        run: echo "started_at=$(date +%s)" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Checkout Code
+        id: prepare_checkout_code
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        id: prepare_setup_python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Create Kind cluster
+        id: infra_create_kind_cluster
+        if: env.LLMDBENCH_CICD_TARGET == 'kind'
+        uses: helm/kind-action@v1
+        with:
+          version: v0.31.0
+
+      - name: Authenticate to Google Cloud
+        id: infra_authenticate_google_cloud
+        if: inputs.bucket_provider == 'gcs' || env.LLMDBENCH_CICD_TARGET == 'gke'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          credentials_json: ${{ secrets.GKE_SA_KEY }}
+
+      - name: Set up gcloud CLI and kubectl
+        id: infra_setup_gcloud_cli
+        if: inputs.bucket_provider == 'gcs' || env.LLMDBENCH_CICD_TARGET == 'gke'
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+          install_components: 'kubectl,gke-gcloud-auth-plugin'
+
+      - name: Get GKE credentials
+        id: infra_get_gke_credentials
+        if: env.LLMDBENCH_CICD_TARGET != 'kind'
+        run: |
+          if [[ $LLMDBENCH_CICD_TARGET == "gke" ]]; then
+            echo "Selected \"Google Kubernetes Engine\" kubeconfig"
+            # google-github-actions/auth sets GOOGLE_APPLICATION_CREDENTIALS and
+            # CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE. Enabling ADC tells
+            # get-credentials to pass --use_application_default_credentials to
+            # gke-gcloud-auth-plugin so it exchanges tokens directly from ADC
+            # instead of shelling out to `gcloud config config-helper`.
+            gcloud config set container/use_application_default_credentials true
+            gcloud container clusters get-credentials "${{ env.GKE_CLUSTER_NAME }}" \
+              --zone "${{ env.GKE_CLUSTER_ZONE }}" \
+              --project "${{ env.GCP_PROJECT_ID }}"
+            gke-gcloud-auth-plugin --use_application_default_credentials > /dev/null
+          fi
+        shell: bash
+
+      - name: Set up kubeconfig from secret
+        id: infra_get_kubeconfig_from_secret
+        if: env.LLMDBENCH_CICD_TARGET != 'kind'
+        run: |
+          mkdir -p ~/.kube
+          if [[ $LLMDBENCH_CICD_TARGET == "cks" ]]; then
+            echo "Selected \"Coreweave\" kubeconfig"
+            echo "${{ secrets.KUBECONFIG_DATA_CKS }}" | base64 -d > ~/.kube/config
+            chmod 600 ~/.kube/config
+          fi
+          if [[ $LLMDBENCH_CICD_TARGET == "ocp" ]]; then
+            echo "Selected \"OpenShift\" kubeconfig"
+            echo "${{ secrets.KUBECONFIG_DATA_OCP }}" | base64 -d > ~/.kube/config
+            chmod 600 ~/.kube/config
+          fi
+        shell: bash
+
+      - name: Install oc (optional on install.sh)
+        id: prereq_install_oc
+        if: env.LLMDBENCH_CICD_TARGET != 'kind'
+        run: |
+          if [[ $LLMDBENCH_CICD_TARGET == "ocp" ]]; then
+            # Install oc (OpenShift CLI) — optional on install.sh
+            if ! command -v oc &>/dev/null; then
+              curl -fsSL --retry 3 --retry-delay 5 -o /tmp/openshift-client-linux.tar.gz \
+                "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/stable/openshift-client-linux.tar.gz"
+              mkdir -p /tmp/oc-extract
+              tar -xzf /tmp/openshift-client-linux.tar.gz -C /tmp/oc-extract
+              sudo mv /tmp/oc-extract/oc /usr/local/bin/
+              sudo mv /tmp/oc-extract/kubectl /usr/local/bin/
+              sudo chmod +x /usr/local/bin/oc
+              sudo chmod +x /usr/local/bin/kubectl
+              rm -rf /tmp/oc-extract /tmp/openshift-client-linux.tar.gz
+            fi
+          fi
+
+      - name: Install specific yq version
+        id: prereq_install_yq
+        uses: frenck/action-setup-yq@v1
+        with:
+          version: 'v4.53.6'
+
+      - name: Show cluster names
+        id: infra_show_cluster_names
+        run: |
+          echo "### Attempting to list cluster names..."
+          if [[ -f ~/.kube/config ]]; then
+            echo "### Cluster names (from \"~/.kube/config\") : $(yq ".clusters[].name" ~/.kube/config | sed ':a;N;$!ba;s/\n/, /g')"
+          fi
+          if [[ -n $KUBECONFIG ]]; then
+            echo "### Cluster names (from \"$KUBECONFIG\") : $(yq ".clusters[].name" "$KUBECONFIG" | sed ':a;N;$!ba;s/\n/, /g')"
+          fi
+        shell: bash
+
+      - name: Show cluster nodes
+        id: infra_show_cluster_nodes
+        run: |
+          echo "### Attempting to list node names..."
+          kubectl get node
+        shell: bash
+
+      - name: Show cluster annotations, labels and resources
+        if: env.LLMDBENCH_IS_VERBOSE == 'true'
+        id: infra_show_cluster_nodes_deep
+        run: |
+          echo "### Attempting to show node annotations..."
+          kubectl get nodes -o json | jq -r '.items[].metadata.annotations'
+          echo ""
+          echo "### Attempting to show node labels..."
+          kubectl get nodes -o json | jq -r '.items[].metadata.labels'
+          echo ""
+          echo "### Attempting to show node resources..."
+          kubectl get nodes -o json | jq -r '.items[].status.allocatable'
+          echo ""
+        shell: bash
+
+      - name: Show cluster storageclasses
+        id: infra_show_cluster_storageclasses
+        run: |
+          echo "### Attempting to list storage classes..."
+          if ! kubectl get storageclass; then
+            exit 1
+          fi
+          IS_DEFAULT_SC=$(kubectl get storageclass  | grep "(default)" || true)
+          if [[ -z $IS_DEFAULT_SC ]]; then
+            echo "ERROR: please define a default StorageClass on your cluster"
+            exit 1
+          fi
+          DEFAULT_SC=$(kubectl get storageclass  | grep "(default)" | cut -d "(" -f 1)
+          if [[ $LLMDBENCH_CICD_TARGET == 'kind' ]]; then
+            exit 0
+          fi
+          echo "Ensuring storageclass \"$DEFAULT_SC\" can create a pvc with accessMode \"ReadWriteMany\"..."
+          cat <<PVC_EOF > pvc.yaml
+          apiVersion: v1
+          kind: PersistentVolumeClaim
+          metadata:
+            name: llm-d-cicd-test-rwx-pvc
+          spec:
+            accessModes:
+              - ReadWriteMany
+            storageClassName: $DEFAULT_SC
+            resources:
+              requests:
+                storage: 1G
+          PVC_EOF
+          kubectl apply -f pvc.yaml
+          cat <<POD_EOF > pod.yaml
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: llm-d-cicd-test-pod
+          spec:
+            containers:
+            - name: llm-d-cicd-test-pod
+              image: ubuntu:latest
+              command: ["sleep"]
+              args: ["infinity"]
+              volumeMounts:
+              - name: my-storage-volume
+                mountPath: /test
+            volumes:
+            - name: my-storage-volume
+              persistentVolumeClaim:
+                claimName: llm-d-cicd-test-rwx-pvc
+          POD_EOF
+          kubectl apply -f pod.yaml
+          kubectl wait --for=jsonpath='{.status.phase}'=Bound pvc/llm-d-cicd-test-rwx-pvc --timeout=300s
+          rm pod.yaml
+          rm pvc.yaml
+        shell: bash
+
+      - name: Create nightly PriorityClass
+        id: infra_create_nightly_prioclass
+        run: |
+          echo "Creating PriorityClass \"$LLMDBENCH_CICD_PRIORITY_CLASS\"..."
+          cat <<PRIORITY_EOF > prioclass.yaml
+          apiVersion: scheduling.k8s.io/v1
+          kind: PriorityClass
+          metadata:
+            name: $LLMDBENCH_CICD_PRIORITY_CLASS
+          value: 1000000
+          preemptionPolicy: PreemptLowerPriority
+          globalDefault: false
+          description: "High priority for nightly CI/CD llm-d workloads — preempts default-priority pods"
+          PRIORITY_EOF
+          kubectl apply -f prioclass.yaml
+          rm prioclass.yaml
+
+      - name: Request TPUs (DWS)
+        id: infra_request_tpus
+        if: env.LLMDBENCH_CICD_TARGET == 'gke' && contains(inputs.accelerator_type, 'tpu') && inputs.tpu_chips > 0
+        run: |
+          kubectl create namespace "$LLMDBENCH_CICD_NS" || echo "Namespace already exists"
+
+          # Map accelerator_type (tpu/v5p, tpu/v6, tpu/v7 or tpu-vX) to GKE accelerator resource name
+          if [[ "$LLMDBENCH_CICD_ACCELERATOR" == "tpu/v6" || "$LLMDBENCH_CICD_ACCELERATOR" == "tpu-v6" ]]; then
+            ACCELERATOR="tpu-v6e-slice"
+          elif [[ "$LLMDBENCH_CICD_ACCELERATOR" == "tpu/v5p" || "$LLMDBENCH_CICD_ACCELERATOR" == "tpu-v5p" ]]; then
+            ACCELERATOR="tpu-v5p-slice"
+          elif [[ "$LLMDBENCH_CICD_ACCELERATOR" == "tpu/v7" || "$LLMDBENCH_CICD_ACCELERATOR" == "tpu-v7" ]]; then
+            ACCELERATOR="tpu7x"
+          else
+            echo "::error::Unsupported TPU accelerator type: $LLMDBENCH_CICD_ACCELERATOR"
+            exit 1
+          fi
+
+          TOPOLOGY="$TPU_TOPOLOGY"
+          CHIPS_TO_REQUEST="$TPU_CHIPS"
+
+          CHIPS_PER_VM=8
+          if [[ "$ACCELERATOR" == "tpu7x" || "$ACCELERATOR" == "tpu-v5p-slice" ]]; then
+            CHIPS_PER_VM=4
+          fi
+
+          # Capacity type the placeholder pins to. Flex-start (DWS) is the default; "spot"
+          # targets Spot node pools; "any" lets the scheduler pick any matching pool.
+          case "$TPU_PROVISIONING" in
+            flex-start) PROVISIONING_SELECTOR='cloud.google.com/gke-flex-start: "true"' ;;
+            spot)       PROVISIONING_SELECTOR='cloud.google.com/gke-spot: "true"' ;;
+            any)        PROVISIONING_SELECTOR='' ;;
+            *) echo "::error::Unsupported tpu_provisioning: $TPU_PROVISIONING"; exit 1 ;;
+          esac
+          NODEPOOL_SELECTOR=''
+          if [ -n "$TPU_NODEPOOL" ]; then
+            NODEPOOL_SELECTOR="cloud.google.com/gke-nodepool: $TPU_NODEPOOL"
+          fi
+
+          VMS=$(( CHIPS_TO_REQUEST / CHIPS_PER_VM ))
+          if [ "$VMS" -lt 1 ]; then
+            VMS=1
+          fi
+
+          echo "Dynamic TPU request parameters calculated:"
+          echo "  CHIPS_TO_REQUEST: $CHIPS_TO_REQUEST"
+          echo "  ACCELERATOR: $ACCELERATOR"
+          echo "  TOPOLOGY: $TOPOLOGY"
+          echo "  CHIPS_PER_VM: $CHIPS_PER_VM"
+          echo "  VMS: $VMS"
+          echo "  PROVISIONING: $TPU_PROVISIONING"
+          echo "  NODEPOOL: ${TPU_NODEPOOL:-<any>}"
+
+          cat <<EOF | kubectl apply -n "$LLMDBENCH_CICD_NS" -f -
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: tpu-request-job
+          spec:
+            parallelism: $VMS
+            completions: $VMS
+            template:
+              spec:
+                # The DWS placeholder is what actually acquires the chips, so it needs the
+                # priority class too; without it the request queues behind priority-0 workloads
+                # on scarce TPU capacity (llm-d/llm-d#1677).
+                priorityClassName: $LLMDBENCH_CICD_PRIORITY_CLASS
+                nodeSelector:
+                  ${PROVISIONING_SELECTOR}
+                  ${NODEPOOL_SELECTOR}
+                  cloud.google.com/gke-tpu-accelerator: $ACCELERATOR
+                  cloud.google.com/gke-tpu-topology: "$TOPOLOGY"
+                containers:
+                - name: tpu-container
+                  image: gcr.io/k8s-staging-perf-tests/sleep:latest
+                  args: ["3600s"]
+                  resources:
+                    requests:
+                      google.com/tpu: "$CHIPS_PER_VM"
+                    limits:
+                      google.com/tpu: "$CHIPS_PER_VM"
+                restartPolicy: OnFailure
+          EOF
+
+          kubectl wait job/tpu-request-job \
+            --for=jsonpath='{.status.ready}'="$VMS" \
+            -n "$LLMDBENCH_CICD_NS" \
+            --timeout="$LLMDBENCH_CICD_JOB_TIMEOUT"
+          # Export topology and accelerator so subsequent steps (like scenario overrides) can read them
+          echo "TPU_ACCELERATOR=$ACCELERATOR" >> "$GITHUB_ENV"
+          echo "TPU_TOPOLOGY=$TOPOLOGY" >> "$GITHUB_ENV"
+
+          {
+            echo "## TPU Status — Nightly ($LLMDBENCH_CICD_SCENARIO on GKE TPU)"
+            echo "| Metric | Count |"
+            echo "|--------|-------|"
+            echo "| TPU Accelerator Type | ${{ inputs.accelerator_type }} |"
+            echo "| GKE Resource Name | $ACCELERATOR |"
+            echo "| TPU Topology | $TOPOLOGY |"
+            echo "| Requested Chips | $CHIPS_TO_REQUEST |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup TPU DWS Request
+        id: infra_clean_tpus
+        if: always() && env.LLMDBENCH_CICD_TARGET == 'gke' && contains(inputs.accelerator_type, 'tpu') && inputs.tpu_chips > 0
+        run: |
+          # Release the chips so test can use them
+          kubectl delete job tpu-request-job -n "$LLMDBENCH_CICD_NS"
+
+      - name: Label node for simulated accelerators
+        id: infra_label_node_for_simulated_accelerators
+        if: env.LLMDBENCH_CICD_TARGET == 'kind'
+        run: |
+          NODE=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+          echo "### Labeling node: $NODE"
+          kubectl label node "$NODE" kubernetes.io/os=linux --overwrite
+        shell: bash
+
+      - name: Check accelerator availability
+        id: infra_check_accelerator_availability
+        if: env.LLMDBENCH_CICD_TARGET != 'kind'
+        continue-on-error: true
+        run: |
+          # Diagnostic only, always exits 0. Records whether the cluster has any accelerator so
+          # "Detect failure category" can label a missing pool as capacity.
+          accel_re='nvidia.com/gpu|amd.com/gpu|google.com/tpu|habana.ai/gaudi|intel.com/gpu|gpu.intel.com/i915|gpu.intel.com/xe'
+          if ! nodes_json=$(kubectl get nodes -o json 2>/dev/null); then
+            echo "::warning::Could not list nodes, skipping accelerator availability check"
+            echo "available=unknown" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node_accels=$(echo "$nodes_json" \
+            | jq -r --arg re "$accel_re" '[.items[].status.capacity // {} | to_entries[] | select(.key | test($re)) | select(((.value | tonumber?) // 0) > 0) | .key] | unique | join(",")' 2>/dev/null || true)
+          # DRA-managed accelerators are not in node capacity
+          dra_drivers=$(kubectl get resourceslices -o json 2>/dev/null \
+            | jq -r '[.items[].spec.driver | select(test("gpu\\.|tpu\\."))] | unique | join(",")' 2>/dev/null || true)
+          if [[ -n $node_accels || -n $dra_drivers ]]; then
+            echo "### Accelerators available: capacity=[${node_accels}] dra=[${dra_drivers}]"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No accelerator resources or DRA ResourceSlices found on the cluster"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+        shell: bash
+
+      - name: Set GCS full path
+        id: prereq_set_gcs_full_path
+        if: inputs.bucket_provider == 'gcs'
+        run: |
+          RUN_DATE=$(date +'%Y-%m-%d')
+          GCS_FULL_PATH="gs://${GCS_BASE_PATH}/$LLMDBENCH_CICD_SCENARIO/$LLMDBENCH_CICD_TARGET/$LLMDBENCH_CICD_METHOD/$RUN_DATE/"
+          DUP_SCENARIO="$LLMDBENCH_CICD_SCENARIO/$LLMDBENCH_CICD_SCENARIO"
+          GCS_FULL_PATH="${GCS_FULL_PATH//$DUP_SCENARIO/$LLMDBENCH_CICD_SCENARIO}"
+          echo "### GCS_FULL_PATH is \"$GCS_FULL_PATH\""
+          echo "GCS_FULL_PATH=$GCS_FULL_PATH" >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Prepare source repositories
+        id: prereq_prepare_repositories
+        run: |
+          if ! git -C "$GITHUB_WORKSPACE" rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+            echo "### ERROR: caller checkout not found at \"$GITHUB_WORKSPACE\""
+            exit 1
+          fi
+
+          caller_repo_name="${GITHUB_REPOSITORY##*/}"
+          caller_sha=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          echo "### Caller repository: $GITHUB_REPOSITORY"
+          echo "### Caller checkout: $GITHUB_WORKSPACE"
+          echo "### Checked-out SHA: $caller_sha"
+          echo "### Workflow SHA: $GITHUB_SHA"
+          if [[ "$caller_sha" != "$GITHUB_SHA" ]]; then
+            echo "### ERROR: caller checkout SHA does not match the workflow SHA"
+            exit 1
+          fi
+
+          if [[ "$caller_repo_name" == "llm-d" ]]; then
+            llmd_repo_path="$GITHUB_WORKSPACE"
+          else
+            llmd_repo_path=$(mktemp -d "$RUNNER_TEMP/llm-d.XXXXXX")
+            git clone --depth 1 --branch main https://github.com/llm-d/llm-d.git "$llmd_repo_path"
+          fi
+
+          if [[ "$caller_repo_name" == "llm-d-benchmark" ]]; then
+            benchmark_repo_path="$GITHUB_WORKSPACE"
+          else
+            benchmark_repo_path=$(mktemp -d "$RUNNER_TEMP/llm-d-benchmark.XXXXXX")
+            git clone --depth 1 --branch main https://github.com/llm-d/llm-d-benchmark.git "$benchmark_repo_path"
+          fi
+
+          echo "### llm-d source: $llmd_repo_path ($(git -C "$llmd_repo_path" rev-parse HEAD))"
+          echo "### llm-d-benchmark source: $benchmark_repo_path ($(git -C "$benchmark_repo_path" rev-parse HEAD))"
+          command_log="$RUNNER_TEMP/lkcmd.txt"
+
+          if [[ $LLMDBENCH_CICD_MATRIX_TYPE != "nightly" && "$caller_repo_name" == "llm-d" ]]; then
+            cd "$llmd_repo_path"
+            git checkout "$LLMDBENCH_CICD_MATRIX_TYPE"
+          fi
+
+          {
+            echo "LLMDBENCH_CICD_REPO_PATH=$llmd_repo_path"
+            echo "LLMDBENCH_CICD_BENCHMARK_PATH=$benchmark_repo_path"
+            echo "LLMDBENCH_CICD_CMD_LOG=$command_log"
+          } >> "$GITHUB_ENV"
+          : > "$command_log"
+          echo "matrix_type=$LLMDBENCH_CICD_MATRIX_TYPE" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+      - name: Install llmdbenchmark
+        id: prereq_install_llmdbenchmark
+        run: |
+          pip uninstall -y llmdbenchmark || true
+          cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
+          if [[ ! -f install.sh ]]; then
+            curl -sSL https://raw.githubusercontent.com/llm-d/llm-d-benchmark/main/install.sh -o install.sh
+            chmod +x install.sh
+          fi
+          ./install.sh -y
+          llmdbenchmark --version
+          if [[ ! -f util/debug_info_on_failure.sh ]]; then
+            curl -sSL https://raw.githubusercontent.com/llm-d/llm-d-benchmark/refs/heads/main/util/debug_info_on_failure.sh -o /tmp/debug_info_on_failure.sh
+            chmod +x /tmp/debug_info_on_failure.sh
+            sudo cp /tmp/debug_info_on_failure.sh /usr/local/bin
+          else
+            sudo cp util/debug_info_on_failure.sh /usr/local/bin
+          fi
+          echo "### llm-d-benchmark code is present at \"$LLMDBENCH_CICD_BENCHMARK_PATH\" (SHA $(git rev-parse HEAD))"
+        shell: bash
+
+      - name: Install Lens
+        id: prereq_install_lens
+        if: inputs.deployment_tool == 'lens'
+        env:
+          LENS_REF: ${{ inputs.lens_ref }}
+        run: |
+          pip install "git+https://github.com/llm-d-incubation/llm-d-lens.git@$LENS_REF#subdirectory=apps/lens"
+          llmd --help
+          echo "LLMD_STATE_DIR=$RUNNER_TEMP/llmd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Apply overrides to llm-d-benchmark scenarios when using kustomize (yaml)
+        id: prereqs_apply_overrides_to_llmdbenchmark_scenarios
+        if: env.LLMDBENCH_CICD_METHOD == 'kustomize'
+        run: |
+          touch "$LLMDBENCH_CICD_CMD_LOG"
+          export LLMDBENCH_CICD_SCENARIO_FILE="$LLMDBENCH_CICD_BENCHMARK_PATH/config/scenarios/$LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-}.yaml"
+          LLMDBENCH_CICD_EFFECTIVE_GUIDE_NAME="${LLMDBENCH_CICD_SCENARIO%/}"
+          export LLMDBENCH_CICD_EFFECTIVE_GUIDE_NAME
+          # Versions, release URLs and chart coordinates come from the shared "guides/env.sh" of the
+          # llm-d checkout.
+          export REPO_ROOT="$LLMDBENCH_CICD_REPO_PATH"
+          # TODO(revisit): version inputs are commented out for now; env.sh defaults (main) or pins (release branches) apply.
+          # export GATEWAY_API_VERSION="$LLMDBENCH_CICD_GATEWAY_API_VERSION"
+          # export GAIE_VERSION="$LLMDBENCH_CICD_GAIE_VERSION"
+          # export ROUTER_RELEASE_VERSION="$LLMDBENCH_CICD_ROUTER_RELEASE_VERSION"
+          # export ROUTER_CHART_VERSION="$LLMDBENCH_CICD_ROUTER_CHART_VERSION"
+          # export ROUTER_STANDALONE_CHART="$LLMDBENCH_CICD_ROUTER_STANDALONE_CHART_URL"
+          # export ROUTER_GATEWAY_CHART="$LLMDBENCH_CICD_ROUTER_GATEWAY_CHART_URL"
+          LLMDBENCH_CICD_GUIDES_ENV_FILE="$LLMDBENCH_CICD_REPO_PATH/guides/env.sh"
+          if [[ ! -f $LLMDBENCH_CICD_GUIDES_ENV_FILE ]]; then
+            echo "### ERROR: \"$LLMDBENCH_CICD_GUIDES_ENV_FILE\" not found"
+            exit 1
+          fi
+          echo "### Sourcing \"$LLMDBENCH_CICD_GUIDES_ENV_FILE\""
+          # shellcheck source=/dev/null
+          source "$LLMDBENCH_CICD_GUIDES_ENV_FILE"
+          mapfile -t LLMDBENCH_CICD_GUIDES_ENV_VARS < <(sed -nE 's/^[[:space:]]*export[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$LLMDBENCH_CICD_GUIDES_ENV_FILE" | awk '!seen[$0]++')
+          echo "### Setting \"INFRA_PROVIDER\" to \"$LLMDBENCH_CICD_INFRA_PROVIDER\" in \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+          lkcmd="yq -i \".scenario[0].kustomize.guideVariableOverrides.INFRA_PROVIDER = \\\"$LLMDBENCH_CICD_INFRA_PROVIDER\\\"\" $LLMDBENCH_CICD_SCENARIO_FILE"
+          echo -n "$lkcmd" > "$LLMDBENCH_CICD_CMD_LOG"
+          eval "$lkcmd"
+          #
+          for var in "${LLMDBENCH_CICD_GUIDES_ENV_VARS[@]}"; do
+            echo "### Setting \"$var\" to \"${!var}\" (from guides/env.sh) in \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+            lkcmd="yq -i \".scenario[0].kustomize.guideVariableOverrides.$var = \\\"${!var}\\\"\" $LLMDBENCH_CICD_SCENARIO_FILE"
+            echo -n "; $lkcmd" >> "$LLMDBENCH_CICD_CMD_LOG"
+            eval "$lkcmd"
+          done
+          #
+          echo "### Setting \"GUIDE_NAME\" to \"${LLMDBENCH_CICD_EFFECTIVE_GUIDE_NAME##*/}\" in \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+          lkcmd="yq -i \".scenario[0].kustomize.guideVariableOverrides.GUIDE_NAME = \\\"${LLMDBENCH_CICD_EFFECTIVE_GUIDE_NAME##*/}\\\"\" $LLMDBENCH_CICD_SCENARIO_FILE"
+          echo -n "; $lkcmd" >> "$LLMDBENCH_CICD_CMD_LOG"
+          eval "$lkcmd"
+          #
+          echo "### Setting \"ACCELERATOR\" to \"$LLMDBENCH_CICD_ACCELERATOR\" in \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+          lkcmd="yq -i \".scenario[0].kustomize.guideVariableOverrides.ACCELERATOR = \\\"$LLMDBENCH_CICD_ACCELERATOR\\\"\" $LLMDBENCH_CICD_SCENARIO_FILE"
+          echo -n "; $lkcmd" >> "$LLMDBENCH_CICD_CMD_LOG"
+          eval "$lkcmd"
+          #
+          if [[ -n $LLMDBENCH_CICD_CONNECTOR ]]; then
+            echo "### Setting \"CONNECTOR\" to \"$LLMDBENCH_CICD_CONNECTOR\" in \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+            lkcmd="yq -i '.scenario[0].kustomize.guideVariableOverrides.CONNECTOR = strenv(LLMDBENCH_CICD_CONNECTOR)' \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+            echo -n "; $lkcmd" >> "$LLMDBENCH_CICD_CMD_LOG"
+            yq -i '.scenario[0].kustomize.guideVariableOverrides.CONNECTOR = strenv(LLMDBENCH_CICD_CONNECTOR)' "$LLMDBENCH_CICD_SCENARIO_FILE"
+          fi
+          if [[ -n $LLMDBENCH_CICD_OFFLOADING_TARGET ]]; then
+            echo "### Setting \"VARIANT\" to \"$LLMDBENCH_CICD_OFFLOADING_TARGET\" in \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+            lkcmd="yq -i \".scenario[0].kustomize.guideVariableOverrides.VARIANT = \\\"$LLMDBENCH_CICD_OFFLOADING_TARGET\\\"\" $LLMDBENCH_CICD_SCENARIO_FILE"
+            echo -n "; $lkcmd" >> "$LLMDBENCH_CICD_CMD_LOG"
+            eval "$lkcmd"
+          fi
+          echo "### Setting \"guideName\" to \"$LLMDBENCH_CICD_EFFECTIVE_GUIDE_NAME\" in \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+          lkcmd="yq -i \".scenario[0].kustomize.guideName = \\\"$LLMDBENCH_CICD_EFFECTIVE_GUIDE_NAME\\\"\" $LLMDBENCH_CICD_SCENARIO_FILE"
+          echo -n "; $lkcmd" >> "$LLMDBENCH_CICD_CMD_LOG"
+          eval "$lkcmd"
+          echo "### Setting \"repoPath\" to \"$LLMDBENCH_CICD_REPO_PATH\" in \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+          lkcmd="yq -i \".scenario[0].kustomize.repoPath = \\\"$LLMDBENCH_CICD_REPO_PATH\\\"\" $LLMDBENCH_CICD_SCENARIO_FILE"
+          echo -n "; $lkcmd" >> "$LLMDBENCH_CICD_CMD_LOG"
+          eval "$lkcmd"
+          echo "### Setting \"NAMESPACE\" to \"$LLMDBENCH_CICD_NS\" in \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+          lkcmd="yq -i \".scenario[0].kustomize.guideVariableOverrides.NAMESPACE = \\\"$LLMDBENCH_CICD_NS\\\"\" $LLMDBENCH_CICD_SCENARIO_FILE"
+          echo -n "; $lkcmd" >> "$LLMDBENCH_CICD_CMD_LOG"
+          eval "$lkcmd"
+          LLMDBENCH_CICD_BACKEND_ACCELERATOR=$(echo "$LLMDBENCH_CICD_ACCELERATOR"/"$LLMDBENCH_CICD_BACKEND" | sed -e 's^//^/^g' -e 's^/$^^g')
+          export LLMDBENCH_CICD_BACKEND_ACCELERATOR
+          echo "### Setting \"acceleratorBackend\" to \"$LLMDBENCH_CICD_BACKEND_ACCELERATOR\" in \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+          lkcmd="yq -i \".scenario[0].kustomize.acceleratorBackend = \\\"$LLMDBENCH_CICD_BACKEND_ACCELERATOR\\\"\" $LLMDBENCH_CICD_SCENARIO_FILE"
+          echo -n "; $lkcmd" >> "$LLMDBENCH_CICD_CMD_LOG"
+          eval "$lkcmd"
+          yq -r .scenario[].kustomize "$LLMDBENCH_CICD_SCENARIO_FILE"
+        shell: bash
+
+      - name: Set harness executable
+        id: prereqs_set_harness_executable
+        if: env.LLMDBENCH_CICD_HARNESS == 'nop' && env.LLMDBENCH_CICD_SCENARIO_DIR == 'cicd'
+        run: |
+            export LLMDBENCH_CICD_SCENARIO_FILE="$LLMDBENCH_CICD_BENCHMARK_PATH/config/scenarios/$LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-}.yaml"
+            echo " ### Setting harness executable to \"llm-d-benchmark.py\" in \"$LLMDBENCH_CICD_SCENARIO_FILE\""
+            yq -i '.scenario[0].harness.executable = "llm-d-benchmark.py"' "$LLMDBENCH_CICD_SCENARIO_FILE"
+
+      - name: List images from kustomize manifest
+        id: prereqs_list_images_from_kustomize_manifests
+        if: env.LLMDBENCH_CICD_METHOD == 'kustomize'
+        run: |
+          LLMDBENCH_CICD_KUSTOMIZE_PATH="$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/modelserver/$LLMDBENCH_CICD_ACCELERATOR/$LLMDBENCH_CICD_BACKEND/$LLMDBENCH_CICD_CONNECTOR/$LLMDBENCH_CICD_OFFLOADING_TARGET/$LLMDBENCH_CICD_INFRA_PROVIDER"
+          kubectl kustomize "$LLMDBENCH_CICD_KUSTOMIZE_PATH"  | grep "image: "
+
+      - name: Apply overrides to kustomize manifests
+        id: prereqs_apply_overrides_to_kustomize_manifests
+        if: env.LLMDBENCH_CICD_METHOD == 'kustomize'
+        run: |
+          LLMDBENCH_CICD_KUSTOMIZE_PATH="$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/modelserver/$LLMDBENCH_CICD_ACCELERATOR/$LLMDBENCH_CICD_BACKEND/$LLMDBENCH_CICD_CONNECTOR/$LLMDBENCH_CICD_OFFLOADING_TARGET/$LLMDBENCH_CICD_INFRA_PROVIDER"
+          echo "Kustomize full path is \"$LLMDBENCH_CICD_KUSTOMIZE_PATH\". Will now attempt to detect model name..."
+          echo "### llm-d source SHA: $(git -C "$LLMDBENCH_CICD_REPO_PATH" rev-parse HEAD)"
+          echo "### Rendered images:"
+          kubectl kustomize "$LLMDBENCH_CICD_KUSTOMIZE_PATH" | yq -r '.. | select(has("image")) | .image' | sort -u
+          detected_model=$(kubectl kustomize "$LLMDBENCH_CICD_KUSTOMIZE_PATH" | yq .spec.template.spec.containers[0].args | sed 's^--model-path=^^g' | grep -Ev "\- \--|\- '|\---|\- \||    \--|.*exec (vllm|sglang)|'|null|#|\"|find|START_RANK|^- [0-9]+$" | sed -e 's^ ^^g' -e 's|^-||g' -e 's^\\^^g' -e '/^$/d' | uniq || true)
+          if [[ -z $detected_model ]]; then
+            detected_model=$(kubectl kustomize "$LLMDBENCH_CICD_KUSTOMIZE_PATH" | yq .spec.leaderWorkerTemplate.workerTemplate.spec.containers[0].args | sed 's^--model-path=^^g' | grep -Ev "\- \--|\- '|\---|\- \||    \--|.*exec (vllm|sglang)|'|null|#|\"|find|START_RANK|^- [0-9]+$" | sed -e 's^ ^^g' -e 's|^-||g' -e 's^\\^^g' -e '/^$/d' | uniq || true)
+          fi
+          if [[ -z $detected_model ]]; then
+            detected_model=$(kubectl kustomize "$LLMDBENCH_CICD_KUSTOMIZE_PATH" | yq .spec.roles[].spec.leaderWorkerTemplate.workerTemplate.spec.containers[0].args | sed 's^--model-path=^^g' | grep -Ev "\- \--|\- '|\---|\- \||    \--|.*exec (vllm|sglang)|'|null|#|\"|find|START_RANK|^- [0-9]+$" | sed -e 's^ ^^g' -e 's|^-||g' -e 's^\\^^g' -e '/^$/d' | uniq || true)
+          fi
+          if [[ -z $detected_model ]]; then
+            echo "### ERROR: unable to detect model"
+            exit 1
+          fi
+          echo "### LLMDBENCH_CICD_DETECTED_MODEL is \"$detected_model\""
+          echo "LLMDBENCH_CICD_DETECTED_MODEL=$detected_model"  >> "$GITHUB_ENV"
+          if [[ $LLMDBENCH_CICD_SCENARIO == "predicted-latency-routing" || $LLMDBENCH_CICD_SCENARIO == "flow-control" ]]; then
+            find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/optimized-baseline/modelserver/" -type f -name "kustomization.yaml" -exec sed -i "s/optimized-baseline/$LLMDBENCH_CICD_SCENARIO/g" {} \;
+            find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/optimized-baseline/modelserver/" -type f -name "kustomization.yaml" -exec bash -c 'echo -n $1:; yq ".namePrefix" $1' _ {} \;
+            find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/optimized-baseline/modelserver/" -type f \( -name "patch-vllm.yaml" -o -name "patch-sglang.yaml" \) -exec sed -i "s/optimized-baseline/$LLMDBENCH_CICD_SCENARIO/g" {} \;
+            find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/$LLMDBENCH_CICD_CONNECTOR/router/" -type f -name "*.yaml" -exec sed -i "s/optimized-baseline/$LLMDBENCH_CICD_SCENARIO/g" {} \;
+          fi
+          echo "### Setting priority class \"$LLMDBENCH_CICD_PRIORITY_CLASS\" on scenario \"$LLMDBENCH_CICD_SCENARIO\""
+          # Match on the manifest's kind rather than on a patch-<name>.yaml filename: guides that ship
+          # whole resources instead of patches (e.g. wide-ep-lws, whose prefill/decode are
+          # LeaderWorkerSets) were silently skipped, so their pods ran at priority 0 and could never
+          # preempt (#1677). The pod template lives at a different path per kind.
+          find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/modelserver/" -type f \( -name "*.yaml" -o -name "*.yml" \) -print0 | \
+          while IFS= read -r -d '' manifest; do
+            kind=$(PC="$LLMDBENCH_CICD_PRIORITY_CLASS" yq -r 'select(documentIndex == 0) | .kind // ""' "$manifest" 2>/dev/null || echo "")
+            case "$kind" in
+              Deployment|StatefulSet|Job|DaemonSet|ReplicaSet)
+                PC="$LLMDBENCH_CICD_PRIORITY_CLASS" yq -i '.spec.template.spec.priorityClassName = env(PC)' "$manifest"
+                echo -n "$manifest ($kind): "; yq '.spec.template.spec.priorityClassName' "$manifest"
+                ;;
+              LeaderWorkerSet)
+                # workerTemplate is required; leaderTemplate is optional and must not be conjured up
+                # empty, since a leaderTemplate without containers fails admission.
+                PC="$LLMDBENCH_CICD_PRIORITY_CLASS" yq -i '.spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName = env(PC)' "$manifest"
+                echo -n "$manifest ($kind, workerTemplate): "; yq '.spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName' "$manifest"
+                if [[ $(yq '.spec.leaderWorkerTemplate.leaderTemplate // ""' "$manifest") != "" ]]; then
+                  PC="$LLMDBENCH_CICD_PRIORITY_CLASS" yq -i '.spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName = env(PC)' "$manifest"
+                  echo -n "$manifest ($kind, leaderTemplate): "; yq '.spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName' "$manifest"
+                fi
+                ;;
+              DisaggregatedSet)
+                # Each role (prefill/decode) embeds a LeaderWorkerSet-style leaderWorkerTemplate.
+                # Only touch templates that already exist, for the same reason as LeaderWorkerSet above
+                # (and so a patch carrying a role without a template doesn't grow one).
+                PC="$LLMDBENCH_CICD_PRIORITY_CLASS" yq -i '(.spec.roles[] | select(.spec.leaderWorkerTemplate.workerTemplate != null) | .spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName) = env(PC)' "$manifest"
+                PC="$LLMDBENCH_CICD_PRIORITY_CLASS" yq -i '(.spec.roles[] | select(.spec.leaderWorkerTemplate.leaderTemplate != null) | .spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName) = env(PC)' "$manifest"
+                echo "$manifest ($kind):"; yq -r '.spec.roles[] | "  " + .name + ": worker=" + (.spec.leaderWorkerTemplate.workerTemplate.spec.priorityClassName // "<none>") + " leader=" + (.spec.leaderWorkerTemplate.leaderTemplate.spec.priorityClassName // "<none>")' "$manifest"
+                ;;
+              *)
+                continue
+                ;;
+            esac
+          done
+          if [[ $LLMDBENCH_CICD_DECODE_PODS != "auto" ]]; then
+            echo "### Setting decode pods to \"$LLMDBENCH_CICD_DECODE_PODS\" on scenario \"$LLMDBENCH_CICD_SCENARIO\""
+            for i in vllm sglang decode; do
+              find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/modelserver/" -type f -name "patch-$i.yaml" ! -exec grep -q "^kind: DisaggregatedSet" {} \; -exec yq ".spec.replicas=$LLMDBENCH_CICD_DECODE_PODS" -i {} \;
+              find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/modelserver/" -type f -name "patch-$i.yaml" ! -exec grep -q "^kind: DisaggregatedSet" {} \; -print -exec yq ".spec.replicas" {} \;
+            done
+          fi
+          if [[ $LLMDBENCH_CICD_PREFILL_PODS != "auto" ]]; then
+            echo "### Setting prefill pods to \"$LLMDBENCH_CICD_PREFILL_PODS\" on scenario \"$LLMDBENCH_CICD_SCENARIO\""
+            for i in prefill; do
+              find "$LLMDBENCH_CICD_KUSTOMIZE_PATH" -type f -name "patch-$i.yaml" ! -exec grep -q "^kind: DisaggregatedSet" {} \; -exec yq ".spec.replicas=$LLMDBENCH_CICD_PREFILL_PODS" -i {} \;
+              find "$LLMDBENCH_CICD_KUSTOMIZE_PATH" -type f -name "patch-$i.yaml" ! -exec grep -q "^kind: DisaggregatedSet" {} \; -print -exec yq ".spec.replicas" {} \;
+            done
+          fi
+          # DisaggregatedSets keep replicas per role and per slice. The inputs mean pods in total, as
+          # for Deployments, so an override also collapses the set to one slice.
+          if [[ $LLMDBENCH_CICD_DECODE_PODS != "auto" || $LLMDBENCH_CICD_PREFILL_PODS != "auto" ]]; then
+            find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/modelserver/" -type f \( -name "*.yaml" -o -name "*.yml" \) -print0 | \
+            while IFS= read -r -d '' manifest; do
+              [[ $(yq -r 'select(documentIndex == 0) | .kind // ""' "$manifest" 2>/dev/null) == "DisaggregatedSet" ]] || continue
+              yq -i '.spec.slices = 1' "$manifest"
+              if [[ $LLMDBENCH_CICD_DECODE_PODS != "auto" ]]; then
+                yq -i "(.spec.roles[] | select(.name == \"decode\") | .spec.replicas) = $LLMDBENCH_CICD_DECODE_PODS" "$manifest"
+              fi
+              if [[ $LLMDBENCH_CICD_PREFILL_PODS != "auto" ]]; then
+                yq -i "(.spec.roles[] | select(.name == \"prefill\") | .spec.replicas) = $LLMDBENCH_CICD_PREFILL_PODS" "$manifest"
+              fi
+              echo -n "$manifest (DisaggregatedSet): "; yq '"slices=" + (.spec.slices | tostring) + " " + ([.spec.roles[] | .name + "=" + (.spec.replicas | tostring)] | join(" "))' "$manifest"
+            done
+          fi
+        shell: bash
+
+      - name: Set up extra command line parameters
+        id: prereqs_setup_extrac_cli_parms_llmdbenchmark
+        run: |
+          export LLMDBENCH_EXTRA_CMD=""
+          export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD=""
+          export LLMDBENCH_EXTRA_RUN_OPERATION_CMD=""
+          export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD=""
+
+          if [[ "$LLMDBENCH_CICD_METHOD" == "kustomize" || "$LLMDBENCH_CICD_ADMIN_PRIVILEGES" == "false" ]]; then
+            export LLMDBENCH_EXTRA_CMD="--non-admin $LLMDBENCH_EXTRA_CMD "
+          fi
+          if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
+            export LLMDBENCH_EXTRA_CMD="--dry-run $LLMDBENCH_EXTRA_CMD "
+          fi
+          if [[ "$LLMDBENCH_IS_VERBOSE" == "true" ]]; then
+            export LLMDBENCH_EXTRA_CMD="--verbose $LLMDBENCH_EXTRA_CMD "
+          fi
+          if [[ $LLMDBENCH_CICD_METHOD == "kustomize" ]]; then
+            export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--pod-restart-budget 3 --kustomize-deploy-timeout $LLMDBENCH_CICD_KUSTOMIZE_STANDUP_TIMEOUT --modelservice-deploy-timeout $LLMDBENCH_CICD_MODELSERVICE_STANDUP_TIMEOUT --standalone-deploy-timeout $LLMDBENCH_CICD_STANDALONE_STANDUP_TIMEOUT $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
+            benchmark_run_help=$(llmdbenchmark run --help)
+            if grep -Fq -- '--no-prism' <<< "$benchmark_run_help"; then
+              export LLMDBENCH_EXTRA_RUN_OPERATION_CMD="--no-prism $LLMDBENCH_EXTRA_RUN_OPERATION_CMD "
+            fi
+          fi
+          export LLMDBENCH_EXTRA_RUN_OPERATION_CMD="--wait-timeout $LLMDBENCH_CICD_RUN_WAIT_TIMEOUT --pvc-bind-timeout $LLMDBENCH_CICD_RUN_PVC_BIND_TIMEOUT --data-access-timeout $LLMDBENCH_CICD_DATA_ACCESS_TIMEOUT $LLMDBENCH_EXTRA_RUN_OPERATION_CMD "
+
+          # harness_resources is "cpu/memory[/memoryLimit]". Always override
+          # harness.resources.memoryLimit too: accelerator overlays may pin their
+          # own limit, and a request above it is rejected by Kubernetes admission.
+          IFS='/' read -r hcpu hmem hmemlimit <<< "$LLMDBENCH_CICD_HARNESS_RESOURCES"
+          hmemlimit=${hmemlimit:-$hmem}
+          hres="--set harness.resources.cpu=$hcpu --set harness.resources.memory=$hmem --set harness.resources.memoryLimit=$hmemlimit"
+          export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="$hres $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
+          export LLMDBENCH_EXTRA_RUN_OPERATION_CMD="$hres $LLMDBENCH_EXTRA_RUN_OPERATION_CMD "
+
+          # Cluster-config supplies target-cluster values (storage class, service
+          # account, runAsUser) that cluster-generic scenarios leave unset. Applies
+          # to both standup and run so the two agree on the same overrides.
+          if [[ -n "$LLMDBENCH_CICD_CLUSTER_CONFIG" ]]; then
+            export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--cluster-config $LLMDBENCH_CICD_CLUSTER_CONFIG $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
+            export LLMDBENCH_EXTRA_RUN_OPERATION_CMD="--cluster-config $LLMDBENCH_CICD_CLUSTER_CONFIG $LLMDBENCH_EXTRA_RUN_OPERATION_CMD "
+          fi
+
+          # "-j" fans the harness out into N parallel task pods. Only meaningful on
+          # run; harnesses that ignore parallelism are unaffected when this is empty.
+          if [[ -n "$LLMDBENCH_CICD_TASKS" ]]; then
+            export LLMDBENCH_EXTRA_RUN_OPERATION_CMD="-j $LLMDBENCH_CICD_TASKS $LLMDBENCH_EXTRA_RUN_OPERATION_CMD "
+          fi
+          if [[ -n $LLMDBENCH_CICD_DETECTED_MODEL ]]; then
+            export LLMDBENCH_EXTRA_RUN_OPERATION_CMD="--model $LLMDBENCH_CICD_DETECTED_MODEL $LLMDBENCH_EXTRA_RUN_OPERATION_CMD "
+          fi
+          if [[ "$LLMDBENCH_MONITORING_ENABLED" == "false" ]]; then
+            export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--no-monitoring $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
+            export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD "
+          fi
+          if [[ "$LLMDBENCH_CICD_DEEP_CLEANING" == "true" ]]; then
+            export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --deep"
+          fi
+          if [[ -n $LLMDBENCH_CICD_DETECTED_MODEL ]]; then
+            export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--models $LLMDBENCH_CICD_DETECTED_MODEL $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
+            export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="--models $LLMDBENCH_CICD_DETECTED_MODEL $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD "
+          fi
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
+            lens_command=standup
+            lens_args=(--wait --timeout "$LLMDBENCH_CICD_KUSTOMIZE_STANDUP_TIMEOUT")
+            if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
+              lens_command=plan
+              lens_args=(--offline)
+            fi
+            lens_args+=("$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO"
+              --source "$LLMDBENCH_CICD_REPO_PATH" --namespace "$LLMDBENCH_CICD_NS"
+              --name "$LLMDBENCH_CICD_R" --skip-admin-parts
+              --var "ACCELERATOR_TYPE=$LLMDBENCH_CICD_ACCELERATOR"
+              --var "MODEL_SERVER=$LLMDBENCH_CICD_BACKEND"
+              --var "INFRA_PROVIDER=${LLMDBENCH_CICD_INFRA_PROVIDER:-base}"
+              --var "MODEL=$LLMDBENCH_CICD_DETECTED_MODEL"
+              --var "MONITORING=$LLMDBENCH_MONITORING_ENABLED")
+            if [[ -n "$LLMDBENCH_CICD_CONNECTOR" ]]; then
+              lens_args+=(--var "CONNECTOR=$LLMDBENCH_CICD_CONNECTOR")
+            fi
+            if [[ -n "$LLMDBENCH_CICD_OFFLOADING_TARGET" ]]; then
+              lens_args+=(--var "VARIANT=$LLMDBENCH_CICD_OFFLOADING_TARGET")
+            fi
+            printf -v LLMDBENCH_LENS_STANDUP_CMD '%q ' llmd "$lens_command" "${lens_args[@]}"
+            echo "### LLMDBENCH_LENS_STANDUP_CMD is \"$LLMDBENCH_LENS_STANDUP_CMD\""
+            echo "LLMDBENCH_LENS_STANDUP_CMD=$LLMDBENCH_LENS_STANDUP_CMD" >> "$GITHUB_ENV"
+          fi
+          echo "### LLMDBENCH_EXTRA_CMD is \"$LLMDBENCH_EXTRA_CMD\""
+          echo "LLMDBENCH_EXTRA_CMD=$LLMDBENCH_EXTRA_CMD" >> "$GITHUB_ENV"
+          echo "### LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD is \"$LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD\""
+          echo "LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD=$LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD" >> "$GITHUB_ENV"
+          echo "### LLMDBENCH_EXTRA_RUN_OPERATION_CMD is \"$LLMDBENCH_EXTRA_RUN_OPERATION_CMD\""
+          echo "LLMDBENCH_EXTRA_RUN_OPERATION_CMD=$LLMDBENCH_EXTRA_RUN_OPERATION_CMD" >> "$GITHUB_ENV"
+          echo "### LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD is \"$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD\""
+          echo "LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD=$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD" >> "$GITHUB_ENV"
+          LLMDBENCH_CICD_GATEWAY_CLASS="${LLMDBENCH_CICD_GATEWAY_CLASS//standalone/epponly}"
+          export LLMDBENCH_CICD_GATEWAY_CLASS
+          echo "LLMDBENCH_CICD_GATEWAY_CLASS is \"$LLMDBENCH_CICD_GATEWAY_CLASS\""
+          echo "LLMDBENCH_CICD_GATEWAY_CLASS=$LLMDBENCH_CICD_GATEWAY_CLASS"  >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Cleanup target cloud
+        id: guide_teardown
+        run: |
+          cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
+          LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --release $LLMDBENCH_CICD_R --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --methods $LLMDBENCH_CICD_METHOD"
+          echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
+          eval "$LLMDBENCH_CMD"
+          kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
+        shell: bash
+
+      - name: Handle namespace and secret (HF_TOKEN) creation in case of kustomize
+        id: infra_handle_namesace_and_secret
+        run: |
+          cd ~
+          touch "$LLMDBENCH_CICD_CMD_LOG"
+          kubectl create namespace "$LLMDBENCH_CICD_NS" --dry-run=client -o yaml | kubectl apply -f -
+          if [[ $LLMDBENCH_CICD_METHOD == "kustomize" ]]; then
+            if [[ -z $LLMDBENCH_HF_TOKEN ]]; then
+              echo "#### Assigning fake value to LLMDBENCH_HF_TOKEN"
+              export LLMDBENCH_HF_TOKEN=hf_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+            fi
+            echo -n "$LLMDBENCH_HF_TOKEN" > hf_token.txt
+            IS_PLAINTEXT=$(echo "$LLMDBENCH_HF_TOKEN" | grep "hf_" || true)
+            if [[ -z $IS_PLAINTEXT ]]; then
+              echo -n "$LLMDBENCH_HF_TOKEN" | base64 -d > hf_token.txt
+            fi
+            kubectl create secret generic llm-d-hf-token --from-file=HF_TOKEN=hf_token.txt --namespace "${LLMDBENCH_CICD_NS}" --dry-run=client -o yaml | kubectl apply -f -
+            rm -rf hf_token.txt
+          fi
+        shell: bash
+
+      - name: Model Download
+        id: infra_model_download
+        if: env.LLMDBENCH_CICD_PERSISTENT_MODEL == 'true'
+        run: |
+          cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
+          LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD standup $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods standalone --step 0-4 --skip-smoketest"
+          echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
+          eval "$LLMDBENCH_CMD"
+
+      - name: Standup
+        id: guide_standup
+        run: |
+          cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
+            LLMDBENCH_CMD="$LLMDBENCH_LENS_STANDUP_CMD"
+          else
+            LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD standup $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods $LLMDBENCH_CICD_METHOD"
+          fi
+          max_attempts=$LLMDBENCH_CICD_STANDUP_ATTEMPTS
+          for attempt in $(seq 1 "$max_attempts"); do
+            echo "### Standup attempt ${attempt}/${max_attempts}"
+            echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
+            if eval "$LLMDBENCH_CMD"; then
+              if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "$LLMDBENCH_IS_DRY_RUN" != "true" ]]; then
+                lens_status="$RUNNER_TEMP/lens-status.json"
+                llmd -o json status "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" > "$lens_status"
+                if ! endpoint=$(jq -er '.inferenceEndpoint.url | strings | select(length > 0)' "$lens_status"); then
+                  echo "::error::Lens did not identify a unique inference endpoint"
+                  jq '{endpointFindings, endpointDetails}' "$lens_status" >&2
+                  exit 1
+                fi
+                echo "LLMDBENCH_EXTRA_RUN_OPERATION_CMD=$LLMDBENCH_EXTRA_RUN_OPERATION_CMD --endpoint-url $endpoint" >> "$GITHUB_ENV"
+              fi
+              exit 0
+            fi
+            if [[ $attempt -lt $max_attempts ]]; then
+              echo "::warning::Standup attempt ${attempt}/${max_attempts} failed, retrying in ${LLMDBENCH_CICD_STANDUP_RETRY_DELAY}s"
+              sleep "$LLMDBENCH_CICD_STANDUP_RETRY_DELAY"
+            fi
+          done
+          echo "::error::Standup failed after ${max_attempts} attempts"
+          exit 1
+        shell: bash
+
+      - name: Debug info (on failure)
+        id: infra_debug_info
+        if: failure()
+        run: |
+          if [[ -f /usr/local/bin/debug_info_on_failure.sh ]]; then
+            /usr/local/bin/debug_info_on_failure.sh "$LLMDBENCH_CICD_NS"
+          else
+            echo "### Unable to obtain debug info"
+          fi
+        shell: bash
+
+      - name: Check for pods unschedulable due to accelerator capacity
+        id: infra_check_accelerator_scheduling
+        if: failure() && env.LLMDBENCH_CICD_TARGET != 'kind'
+        continue-on-error: true
+        run: |
+          # Diagnostic only, always exits 0. Flags pods still Pending on an accelerator resource
+          # the scheduler reported as missing or exhausted.
+          accel_re='Insufficient (nvidia\.com/gpu|amd\.com/gpu|google\.com/tpu|habana\.ai/gaudi|intel\.com/gpu|gpu\.intel\.com/[a-z0-9]+)|device class [a-z0-9.-]*(gpu|tpu)[a-z0-9.-]* does not exist|cannot allocate all claims'
+          if ! pods_json=$(kubectl get pods -n "$LLMDBENCH_CICD_NS" -o json 2>/dev/null) \
+             || ! events_json=$(kubectl get events -n "$LLMDBENCH_CICD_NS" --field-selector reason=FailedScheduling -o json 2>/dev/null); then
+            echo "::warning::Could not list pods or events, skipping accelerator scheduling check"
+            echo "insufficient=unknown" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pending=$(echo "$pods_json" | jq -c '[.items[] | select(.status.phase == "Pending") | .metadata.name]' 2>/dev/null || echo '[]')
+          hits=$(echo "$events_json" | jq -r --argjson pending "$pending" --arg re "$accel_re" \
+            '[.items[] | select(.involvedObject.kind == "Pod" and (.involvedObject.name as $n | $pending | index($n)) and (.message | test($re))) | .involvedObject.name] | unique | join(",")' 2>/dev/null || true)
+          # Crashed pods outrank Pending ones: a crash loop holds GPUs and blocks the last replica.
+          crashed=$(echo "$pods_json" | jq -r \
+            '[.items[] | select([.status.containerStatuses[]? | (.restartCount > 0) or (.state.waiting.reason? // "" | test("CrashLoopBackOff|Error")) or ((.state.terminated.exitCode? // 0) != 0) or ((.lastState.terminated.exitCode? // 0) != 0)] | any) | .metadata.name] | unique | join(",")' 2>/dev/null || true)
+          if [[ -n $hits && -n $crashed ]]; then
+            echo "### Pending on accelerator (${hits}) but pods crashed (${crashed}), not a capacity failure"
+            echo "insufficient=false" >> "$GITHUB_OUTPUT"
+          elif [[ -n $hits ]]; then
+            echo "::warning::Pods still Pending for lack of accelerator capacity: ${hits}"
+            echo "insufficient=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "### No pods pending on accelerator capacity"
+            echo "insufficient=false" >> "$GITHUB_OUTPUT"
+          fi
+        shell: bash
+
+      - name: Display image list for all pods
+        id: guide_image_info
+        if: always()
+        run: |
+          {
+              echo -e "POD\tCONTAINER\tIMAGE\tTAG"
+              for pod in $(kubectl -n "$LLMDBENCH_CICD_NS" get pods -o jsonpath='{.items[*].metadata.name}')
+              do
+                  kubectl -n "$LLMDBENCH_CICD_NS" get pod "$pod" -o jsonpath='{range .spec.containers[*]}{.name}{"\t"}{.image}{"\n"}{end}' \
+                  | while IFS=$'\t' read -r container image
+                  do
+                      [[ -z $container ]] && continue
+                      if [[ $image == *:* && $image != *:*/* ]]
+                      then
+                          tag=${image##*:}
+                          repo=${image%:*}
+                      else
+                          tag="latest"
+                          repo=$image
+                      fi
+                      echo -e "${pod}\t${container}\t${repo}\t${tag}"
+                  done
+              done
+          } | awk -F'\t' '
+          {
+              for (i = 1; i <= NF; i++) {
+                  len = length($i)
+                  if (len > width[i]) width[i] = len
+              }
+              line[NR] = $0
+              cols[NR] = NF
+          }
+          END {
+              for (r = 1; r <= NR; r++) {
+                  n = split(line[r], f, "\t")
+                  out = ""
+                  for (i = 1; i <= n; i++) {
+                      sep = (i < n) ? "  " : ""
+                      out = out sprintf("%-*s%s", width[i], f[i], sep)
+                  }
+                  print out
+              }
+          }'
+        shell: bash
+
+      - name: Run
+        id: benchmark_run
+        run: |
+          cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
+          if [[ "$LLMDBENCH_CICD_TARGET" == "kind" && "${{ inputs.standup_method }}" == "fma" ]]; then
+            echo "Temporarily unable to test \"fma\" on \"kind\" clusters"
+          elif [[ "$LLMDBENCH_CICD_TARGET" == "gke" && "${{ inputs.standup_method }}" == "fma" ]]; then
+            echo "Temporarily unable to test \"fma\" on \"gke\" clusters"
+          elif [[ "$LLMDBENCH_CICD_TARGET" == "cks" && "${{ inputs.standup_method }}" == "fma" ]]; then
+            echo "Temporarily unable to test \"fma\" on \"cks\" clusters"
+          else
+            LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD run $LLMDBENCH_EXTRA_RUN_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --methods $LLMDBENCH_CICD_METHOD --harness $LLMDBENCH_CICD_HARNESS --workload $LLMDBENCH_CICD_WORKLOAD"
+            echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
+            eval "$LLMDBENCH_CMD"
+          fi
+        shell: bash
+
+      - name: Harness pod log (on failure)
+        id: infra_harness_pod_log
+        if: failure()
+        run: |
+          kubectl -n "$LLMDBENCH_CICD_NS" logs -l app=llmdbench-harness-launcher
+        shell: bash
+
+      # Separate cancellation-sensitive waiting from recovery. Keep all
+      # code in the runtime release; the optional second checkout supplies YAML only.
+      - name: Prepare router validation
+        id: prepare_llmdv
+        if: ${{ !cancelled() && steps.guide_standup.outcome == 'success' && inputs.standup_method == 'kustomize' && inputs.llmdv_version != '' && inputs.dry_run != 'true' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          LLMDV_JOB_STARTED_AT: ${{ steps.llmdv_clock.outputs.started_at }}
+          LLMDV_VERSION: ${{ inputs.llmdv_version }}
+          LLMDV_IMAGE: ghcr.io/llm-d-incubation/llm-d-validate:v${{ inputs.llmdv_version }}
+          LLMDV_PACKAGE: ''
+          LLMDV_PROFILE_REPOSITORY: ${{ inputs.llmdv_profile_repository }}
+          LLMDV_PROFILE_REF: ${{ inputs.llmdv_profile_ref }}
+          LLMDV_PROFILE: ${{ inputs.llmdv_profile }}
+        run: |
+          if [[ ! "$LLMDV_JOB_STARTED_AT" =~ ^[0-9]+$ ]]; then
+            echo '::warning::Cannot establish remaining job budget; skipping llmdv'
+            echo '- llmdv skipped: remaining job budget is unknown.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # 20 prepare + 16 verify + 5 recover + 5 upload + 20 existing cleanup.
+          if (( $(date +%s) - LLMDV_JOB_STARTED_AT >= (240 - 66) * 60 )); then
+            echo '::warning::Insufficient remaining job budget; skipping llmdv'
+            echo '- llmdv skipped: reserving time for cleanup and benchmark uploads.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ ! "$LLMDV_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo '::error::llmdv_version must name a released version (X.Y.Z)'
+            exit 2
+          fi
+          if [[ ! "$LLMDV_PROFILE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo '::error::llmdv_profile_repository must be a public GitHub owner/repository'
+            exit 2
+          fi
+          LLMDV_PROFILE_REF="${LLMDV_PROFILE_REF:-v$LLMDV_VERSION}"
+          if [[ "$LLMDV_PROFILE_REF" == -* ]]; then
+            echo '::error::Invalid profile ref'
+            exit 2
+          fi
+          export LLMDV_PROFILE_REF
+          llmdv_temp=$(mktemp -d "$RUNNER_TEMP/llmdv.XXXXXXXX")
+          {
+            echo "work_dir=$llmdv_temp"
+            echo "runs_dir=$llmdv_temp/llmdv-runs"
+            echo "artifact_name=llmdv-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${llmdv_temp##*/}"
+          } >> "$GITHUB_OUTPUT"
+          mkdir -p "$llmdv_temp/llmdv-runs"
+          timeout -k 5 120 git clone -q --depth 1 --branch "v$LLMDV_VERSION" \
+            https://github.com/llm-d-incubation/llm-d-validate.git "$llmdv_temp/runtime"
+          export LLMDV_PROFILE_ROOT="$llmdv_temp/runtime"
+          if [[ "$LLMDV_PROFILE_REPOSITORY" != llm-d-incubation/llm-d-validate || "$LLMDV_PROFILE_REF" != "v$LLMDV_VERSION" ]]; then
+            export LLMDV_PROFILE_ROOT="$llmdv_temp/profiles"
+            git init -q "$LLMDV_PROFILE_ROOT"
+            git -C "$LLMDV_PROFILE_ROOT" remote add origin "https://github.com/$LLMDV_PROFILE_REPOSITORY.git"
+            timeout -k 5 120 git -C "$LLMDV_PROFILE_ROOT" fetch -q --depth 1 origin "$LLMDV_PROFILE_REF"
+            git -C "$LLMDV_PROFILE_ROOT" checkout -q --detach FETCH_HEAD
+          fi
+          RUNNER_TEMP="$llmdv_temp" exec bash "$llmdv_temp/runtime/deploy/llm-d-nightly/smoke-step.sh" prepare
+        shell: bash
+
+      - name: Wait for router validation
+        id: validate_llmdv
+        if: ${{ !cancelled() && steps.prepare_llmdv.outputs.status == 'prepared' }}
+        continue-on-error: true
+        timeout-minutes: 16
+        env:
+          RUN_DIR: ${{ steps.prepare_llmdv.outputs.work_dir }}
+        run: RUNNER_TEMP="$RUN_DIR" exec bash "$RUN_DIR/runtime/deploy/llm-d-nightly/smoke-step.sh" verify
+        shell: bash
+
+      - name: Finalize and collect router validation
+        id: finalize_llmdv
+        if: always() && steps.prepare_llmdv.outputs.work_dir != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          RUN_DIR: ${{ steps.prepare_llmdv.outputs.work_dir }}
+          LLMDV_CANCELLED: ${{ job.status == 'cancelled' }}
+        run: |
+          if [[ -f "$RUN_DIR/llmdv-state.json" ]]; then
+            RUNNER_TEMP="$RUN_DIR" exec bash "$RUN_DIR/runtime/deploy/llm-d-nightly/smoke-step.sh" finalize
+          fi
+        shell: bash
+
+      - name: Teardown
+        id: guide_teardown_again
+        if: always()
+        run: |
+          if [[ $LLMDBENCH_CICD_CLEANUP == 'false' ]]; then
+            exit 0
+          fi
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
+            exit 0
+          fi
+          teardown_status=0
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "${{ steps.guide_standup.outcome }}" != "skipped" ]]; then
+            if llmd teardown "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes; then
+              :
+            else
+              teardown_status=$?
+            fi
+          fi
+
+          HAS_LLMDBENCHMARK_VERSION=$(llmdbenchmark 2>&1 --version | grep '^llmdbenchmark:' | cut -d ':' -f 2 || true)
+          if [[ -z $HAS_LLMDBENCHMARK_VERSION ]]; then
+            echo "### llmdbenchmark was not even installed, will not attempt to teardown"
+          else
+            cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
+            LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD  --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods $LLMDBENCH_CICD_METHOD"
+            echo "### $LLMDBENCH_CMD ###"
+            if $LLMDBENCH_CMD; then
+              :
+            else
+              teardown_status=1
+            fi
+          fi
+          kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
+          if [[ $teardown_status -ne 0 ]]; then
+            exit "$teardown_status"
+          fi
+        shell: bash
+
+#      - name: Upload llm-d-validate results
+#        id: upload_llmdv
+#        if: always() && steps.prepare_llmdv.outputs.runs_dir != ''
+#        continue-on-error: true
+#        timeout-minutes: 5
+#        uses: actions/upload-artifact@v4
+#        with:
+#          name: ${{ steps.prepare_llmdv.outputs.artifact_name }}
+#          path: ${{ steps.prepare_llmdv.outputs.runs_dir }}
+#          if-no-files-found: warn
+
+      - name: Report validation integration problems
+        if: always() && (steps.prepare_llmdv.outcome == 'failure' || (steps.validate_llmdv.outcome == 'failure' && steps.validate_llmdv.outputs.verification_exit != '1') || (steps.finalize_llmdv.outcome == 'failure' && steps.finalize_llmdv.outputs.verification_exit != '1'))
+        continue-on-error: true
+        run: |
+          echo '::warning::llmdv integration failed; this is not a guide verdict'
+          echo '- llmdv integration failed; see step logs. This is not a guide verdict.' >> "$GITHUB_STEP_SUMMARY"
+        shell: bash
+
+      - name: Debug info (on failure)
+        id: infra_debug_info_again
+        if: failure()
+        run: |
+          if [[ -f /usr/local/bin/debug_info_on_failure.sh ]]; then
+            /usr/local/bin/debug_info_on_failure.sh "$LLMDBENCH_CICD_NS"
+          else
+            echo "### Unable to obtain debug info"
+          fi
+        shell: bash
+
+#      - name: Upload results to GCS
+#        id: infra_upload_results_to_gcs
+#        if: env.LLMDBENCH_CICD_TARGET != 'kind'
+#        run: |
+#          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+#            echo "Skipping data upload to bucket, due to \"dry-run\" mode activated"
+#          else
+#            cd "$LLMDBENCH_WORKSPACE"
+#            REG_RESULTS=$(find . -name results | sed "s^/results$^^g" | cut -d '/' -f 2)
+#            if [[ -n "$REG_RESULTS" && -d "$REG_RESULTS" ]]; then
+#              find "$REG_RESULTS"/ -name run_metadata.yaml -exec sh -c 'echo "github_run_id: \"$2\"" >> "$1"' _ {} "${{ github.run_id }}" \;
+#              echo "Uploading data from directory \"REG_RESULTS\" to \"$GCS_FULL_PATH\""
+#              gcloud storage cp -r "$REG_RESULTS"/ "$GCS_FULL_PATH" || true
+#              # Commenting out for now, this can be made into knob later.
+#              #echo "Skipping data upload to official bucket, due to test in fork, instead uploading to igw_benchmark"
+#              #gcloud storage cp -r $REG_RESULTS/ gs://igw-e2e-benchmark-results/tpu/$LLMDBENCH_CICD_SCENARIO || true
+#            else
+#              echo "### No benchmark results directory found to upload"
+#            fi
+#          fi
+#        shell: bash
+
+      - name: Block waiting for Standalone baseline
+        id: infra_block_waiting_for_standalone_baseline
+        if: env.LLMDBENCH_CICD_TARGET == 'ocp' && inputs.bucket_provider == 'gcs' && inputs.standup_method == 'fma'
+        run: |
+          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+            echo "Skipping waiting for \"standalone baseline\", due to \"dry-run\" mode activated"
+            exit 0
+          else
+            RUN_DATE=$(date +'%Y-%m-%d')
+            POLL=30
+            while true; do
+              # Match different standalone outputs: a completed run uploads a compressed
+              # workspace.tar.zst; older / --no-compress runs leave a loose benchmark_report*.
+              brl=$(gcloud storage ls -l -r "gs://${GCS_BASE_PATH}/$LLMDBENCH_CICD_SCENARIO/standalone/$RUN_DATE/*/results/*/workspace.tar.zst" 2>/dev/null) || true
+              if [[ -z "$brl" ]]; then
+                brl=$(gcloud storage ls -l -r "gs://${GCS_BASE_PATH}/$LLMDBENCH_CICD_SCENARIO/standalone/$RUN_DATE/*/results/*/benchmark_report*" 2>/dev/null) || true
+              fi
+              if [[ -z "$brl" ]]; then
+                echo "Standalone baseline for \"$RUN_DATE\" still not present. Waiting $POLL seconds and trying again..."
+                sleep $POLL
+              else
+                latest_entry=$(echo "$brl" | sort -k 2 | tail -n 2 | head -n 1 | awk '{ print $3 }')
+                latest_dir=$(echo "$latest_entry" | sed "s^gs://${GCS_BASE_PATH}/$LLMDBENCH_CICD_SCENARIO/standalone/$RUN_DATE/^^g" | cut -d '/' -f 1)
+                echo "Standalone baseline for \"$RUN_DATE\" is \"$latest_dir\"."
+                exit 0
+              fi
+            done
+          fi
+          exit 1
+        shell: bash
+
+      # Gate after cleanup so a validation failure cannot suppress it.
+      - name: Gate on the recorded validation verdict
+        id: gate_llmdv
+        if: always() && inputs.llmdv_blocking == 'true' && (steps.validate_llmdv.outputs.verification_exit == '1' || steps.finalize_llmdv.outputs.verification_exit == '1')
+        run: exit 1
+        shell: bash
+
+      - name: Detect failure category
+        id: detect_failure
+        if: failure()
+        run: |
+          CATEGORY=""
+          if [ "${{ steps.benchmark_run.outcome }}" = "failure" ]; then
+            CATEGORY="benchmark"
+          elif [ "${{ steps.gate_llmdv.outcome }}" = "failure" ]; then
+            CATEGORY="validation"
+          elif [ "${{ steps.infra_request_tpus.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_check_accelerator_availability.outputs.available }}" = "false" ] || \
+               [ "${{ steps.infra_check_accelerator_scheduling.outputs.insufficient }}" = "true" ]; then
+            CATEGORY="capacity"
+          elif [ "${{ steps.guide_standup.outcome }}" = "failure" ] || \
+               [ "${{ steps.guide_teardown.outcome }}" = "failure" ] || \
+               [ "${{ steps.guide_teardown_again.outcome }}" = "failure" ]; then
+            CATEGORY="guide"
+          elif [ "${{ steps.prereq_install_oc.outcome }}" = "failure" ] || \
+               [ "${{ steps.prereq_install_yq.outcome }}" = "failure" ] || \
+               [ "${{ steps.prereq_set_gcs_full_path.outcome }}" = "failure" ] || \
+               [ "${{ steps.prereq_prepare_repositories.outcome }}" = "failure" ] || \
+               [ "${{ steps.prereq_install_llmdbenchmark.outcome }}" = "failure" ] || \
+               [ "${{ steps.prereq_install_lens.outcome }}" = "failure" ] || \
+               [ "${{ steps.prereqs_apply_overrides_to_llmdbenchmark_scenarios.outcome }}" = "failure" ] || \
+               [ "${{ steps.prereqs_set_harness_executable.outcome }}" = "failure" ] || \
+               [ "${{ steps.prereqs_apply_overrides_to_kustomize_manifests.outcome }}" = "failure" ] || \
+               [ "${{ steps.prereqs_setup_extrac_cli_parms_llmdbenchmark.outcome }}" = "failure" ]; then
+            CATEGORY="prereqs"
+          elif [ "${{ steps.infra_create_kind_cluster.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_authenticate_google_cloud.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_setup_gcloud_cli.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_get_gke_credentials.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_get_kubeconfig_from_secret.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_show_cluster_names.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_show_cluster_nodes.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_show_cluster_storageclasses.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_create_nightly_prioclass.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_label_node_for_simulated_accelerators.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_handle_namesace_and_secret.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_model_download.outcome }}" = "failure" ] || \
+               [ "${{ steps.infra_block_waiting_for_standalone_baseline.outcome }}" = "failure" ]; then
+            CATEGORY="infra"
+          elif [ "${{ steps.prepare_checkout_code.outcome }}" = "failure" ] || \
+               [ "${{ steps.prepare_setup_python.outcome }}" = "failure" ]; then
+            CATEGORY="prepare"
+          fi
+          echo "failure_category=$CATEGORY" >> "$GITHUB_OUTPUT"
+        shell: bash
