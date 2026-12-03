@@ -3,10 +3,6 @@ name: CI - Generic Nightly Run Benchmark
 on:
   workflow_call:
     inputs:
-      test_only:
-        description: 'Run a manually dispatched test without publishing results'
-        required: true
-        type: boolean
       deployment_tool:
         description: 'Deployment lifecycle CLI (llmdbenchmark or lens)'
         required: false
@@ -308,7 +304,6 @@ on:
 
 jobs:
   ensure-nightly-build-image:
-    if: inputs.test_only && github.event_name == 'workflow_dispatch'
     name: Ensure Nightly Build Image
 #    runs-on: ubuntu-latest
     runs-on: ubuntu-26.04
