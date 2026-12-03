@@ -1265,10 +1265,11 @@ jobs:
             echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
             if eval "$LLMDBENCH_CMD"; then
               if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "$LLMDBENCH_IS_DRY_RUN" != "true" ]]; then
-                llmd -o json status "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" > "$RUNNER_TEMP/lens-status.json"
-                if ! endpoint=$(jq -er '.inferenceEndpoint.url | strings | select(length > 0)' "$RUNNER_TEMP/lens-status.json"); then
+                lens_status="$RUNNER_TEMP/lens-status.json"
+                llmd -o json status "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" > "$lens_status"
+                if ! endpoint=$(jq -er '.inferenceEndpoint.url | strings | select(length > 0)' "$lens_status"); then
                   echo "::error::Lens did not identify a unique inference endpoint"
-                  jq '{endpointFindings, endpointDetails}' "$RUNNER_TEMP/lens-status.json" >&2
+                  jq '{endpointFindings, endpointDetails}' "$lens_status" >&2
                   exit 1
                 fi
                 echo "LLMDBENCH_EXTRA_RUN_OPERATION_CMD=$LLMDBENCH_EXTRA_RUN_OPERATION_CMD --endpoint-url $endpoint" >> "$GITHUB_ENV"
