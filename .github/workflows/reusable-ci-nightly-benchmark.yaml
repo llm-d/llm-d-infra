@@ -1192,6 +1192,12 @@ jobs:
               --var "INFRA_PROVIDER=${LLMDBENCH_CICD_INFRA_PROVIDER:-base}"
               --var "MODEL=$LLMDBENCH_CICD_DETECTED_MODEL"
               --var "MONITORING=$LLMDBENCH_MONITORING_ENABLED")
+            if [[ -n "$LLMDBENCH_CICD_CONNECTOR" ]]; then
+              lens_args+=(--var "CONNECTOR=$LLMDBENCH_CICD_CONNECTOR")
+            fi
+            if [[ -n "$LLMDBENCH_CICD_OFFLOADING_TARGET" ]]; then
+              lens_args+=(--var "VARIANT=$LLMDBENCH_CICD_OFFLOADING_TARGET")
+            fi
             printf -v LLMDBENCH_LENS_STANDUP_CMD '%q ' llmd "$lens_command" "${lens_args[@]}"
             echo "### LLMDBENCH_LENS_STANDUP_CMD is \"$LLMDBENCH_LENS_STANDUP_CMD\""
             echo "LLMDBENCH_LENS_STANDUP_CMD=$LLMDBENCH_LENS_STANDUP_CMD" >> "$GITHUB_ENV"
@@ -1418,10 +1424,10 @@ jobs:
             echo '- llmdv skipped: remaining job budget is unknown.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # 20 prepare + 16 verify + 5 recover + 20 existing cleanup.
-          if (( $(date +%s) - LLMDV_JOB_STARTED_AT >= (240 - 61) * 60 )); then
+          # 20 prepare + 16 verify + 5 recover + 5 upload + 20 existing cleanup.
+          if (( $(date +%s) - LLMDV_JOB_STARTED_AT >= (240 - 66) * 60 )); then
             echo '::warning::Insufficient remaining job budget; skipping llmdv'
-            echo '- llmdv skipped: reserving time for cleanup.' >> "$GITHUB_STEP_SUMMARY"
+            echo '- llmdv skipped: reserving time for cleanup and benchmark uploads.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if [[ ! "$LLMDV_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -1489,11 +1495,11 @@ jobs:
           if [[ $LLMDBENCH_CICD_CLEANUP == 'false' ]]; then
             exit 0
           fi
-          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
-            if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" || "${{ steps.guide_standup.outcome }}" == "skipped" ]]; then
-              exit 0
-            fi
-            teardown_status=0
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
+            exit 0
+          fi
+          teardown_status=0
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "${{ steps.guide_standup.outcome }}" != "skipped" ]]; then
             if llmd teardown "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes; then
               :
             else
@@ -1515,7 +1521,7 @@ jobs:
             fi
           fi
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
-          if [[ ${teardown_status:-0} -ne 0 ]]; then
+          if [[ $teardown_status -ne 0 ]]; then
             exit "$teardown_status"
           fi
         shell: bash
