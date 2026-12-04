@@ -3,6 +3,16 @@ name: CI - Generic Nightly Run Benchmark
 on:
   workflow_call:
     inputs:
+      deployment_tool:
+        description: 'Deployment lifecycle CLI (llmdbenchmark or lens)'
+        required: false
+        type: string
+        default: llmdbenchmark
+      lens_ref:
+        description: 'llm-d-lens Git revision used by the Lens deployment path'
+        required: false
+        type: string
+        default: '684ca23d4d29ebc460552312266721d4f4838a05'
       scenario_dir:
         description: 'Directory housing the scenarios'
         required: false
@@ -294,8 +304,8 @@ on:
 #    branches:
 #      - main
 
-  schedule:
-    - cron: '0 0 * * *'  # Daily at midnight UTC
+#  schedule:
+#    - cron: '0 0 * * *'  # Daily at midnight UTC
 
 jobs:
   ensure-nightly-build-image:
@@ -410,6 +420,7 @@ jobs:
       failure_category: ${{ steps.detect_failure.outputs.failure_category }}
       matrix_type: ${{ steps.prereq_prepare_repositories.outputs.matrix_type }}
     env:
+      LLMDBENCH_CICD_DEPLOYMENT_TOOL: ${{ inputs.deployment_tool }}
       LLMDBENCH_CICD_NS: ${{ inputs.cluster_namespace || 'llmdbenchcicd' }}
       LLMDBENCH_CICD_R: ${{ inputs.helm_release || 'standalone' }}
       LLMDBENCH_CICD_SCENARIO_DIR: ${{ inputs.scenario_dir || 'cicd' }}
@@ -905,6 +916,17 @@ jobs:
           echo "### llm-d-benchmark code is present at \"$LLMDBENCH_CICD_BENCHMARK_PATH\" (SHA $(git rev-parse HEAD))"
         shell: bash
 
+      - name: Install Lens
+        id: prereq_install_lens
+        if: inputs.deployment_tool == 'lens'
+        env:
+          LENS_REF: ${{ inputs.lens_ref }}
+        run: |
+          pip install "git+https://github.com/llm-d-incubation/llm-d-lens.git@$LENS_REF#subdirectory=apps/lens"
+          llmd --help
+          echo "LLMD_STATE_DIR=$RUNNER_TEMP/llmd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+        shell: bash
+
       - name: Apply overrides to llm-d-benchmark scenarios when using kustomize (yaml)
         id: prereqs_apply_overrides_to_llmdbenchmark_scenarios
         if: env.LLMDBENCH_CICD_METHOD == 'kustomize'
@@ -1117,7 +1139,10 @@ jobs:
           fi
           if [[ $LLMDBENCH_CICD_METHOD == "kustomize" ]]; then
             export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--pod-restart-budget 3 --kustomize-deploy-timeout $LLMDBENCH_CICD_KUSTOMIZE_STANDUP_TIMEOUT --modelservice-deploy-timeout $LLMDBENCH_CICD_MODELSERVICE_STANDUP_TIMEOUT --standalone-deploy-timeout $LLMDBENCH_CICD_STANDALONE_STANDUP_TIMEOUT $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
-            export LLMDBENCH_EXTRA_RUN_OPERATION_CMD="--no-prism $LLMDBENCH_EXTRA_RUN_OPERATION_CMD "
+            benchmark_run_help=$(llmdbenchmark run --help)
+            if grep -Fq -- '--no-prism' <<< "$benchmark_run_help"; then
+              export LLMDBENCH_EXTRA_RUN_OPERATION_CMD="--no-prism $LLMDBENCH_EXTRA_RUN_OPERATION_CMD "
+            fi
           fi
           export LLMDBENCH_EXTRA_RUN_OPERATION_CMD="--wait-timeout $LLMDBENCH_CICD_RUN_WAIT_TIMEOUT --pvc-bind-timeout $LLMDBENCH_CICD_RUN_PVC_BIND_TIMEOUT --data-access-timeout $LLMDBENCH_CICD_DATA_ACCESS_TIMEOUT $LLMDBENCH_EXTRA_RUN_OPERATION_CMD "
 
@@ -1156,6 +1181,31 @@ jobs:
           if [[ -n $LLMDBENCH_CICD_DETECTED_MODEL ]]; then
             export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--models $LLMDBENCH_CICD_DETECTED_MODEL $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
             export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="--models $LLMDBENCH_CICD_DETECTED_MODEL $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD "
+          fi
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
+            lens_command=standup
+            lens_args=(--wait --timeout "$LLMDBENCH_CICD_KUSTOMIZE_STANDUP_TIMEOUT")
+            if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
+              lens_command=plan
+              lens_args=(--offline)
+            fi
+            lens_args+=("$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO"
+              --source "$LLMDBENCH_CICD_REPO_PATH" --namespace "$LLMDBENCH_CICD_NS"
+              --name "$LLMDBENCH_CICD_R" --skip-admin-parts
+              --var "ACCELERATOR_TYPE=$LLMDBENCH_CICD_ACCELERATOR"
+              --var "MODEL_SERVER=$LLMDBENCH_CICD_BACKEND"
+              --var "INFRA_PROVIDER=${LLMDBENCH_CICD_INFRA_PROVIDER:-base}"
+              --var "MODEL=$LLMDBENCH_CICD_DETECTED_MODEL"
+              --var "MONITORING=$LLMDBENCH_MONITORING_ENABLED")
+            if [[ -n "$LLMDBENCH_CICD_CONNECTOR" ]]; then
+              lens_args+=(--var "CONNECTOR=$LLMDBENCH_CICD_CONNECTOR")
+            fi
+            if [[ -n "$LLMDBENCH_CICD_OFFLOADING_TARGET" ]]; then
+              lens_args+=(--var "VARIANT=$LLMDBENCH_CICD_OFFLOADING_TARGET")
+            fi
+            printf -v LLMDBENCH_LENS_STANDUP_CMD '%q ' llmd "$lens_command" "${lens_args[@]}"
+            echo "### LLMDBENCH_LENS_STANDUP_CMD is \"$LLMDBENCH_LENS_STANDUP_CMD\""
+            echo "LLMDBENCH_LENS_STANDUP_CMD=$LLMDBENCH_LENS_STANDUP_CMD" >> "$GITHUB_ENV"
           fi
           echo "### LLMDBENCH_EXTRA_CMD is \"$LLMDBENCH_EXTRA_CMD\""
           echo "LLMDBENCH_EXTRA_CMD=$LLMDBENCH_EXTRA_CMD" >> "$GITHUB_ENV"
@@ -1215,12 +1265,26 @@ jobs:
         id: guide_standup
         run: |
           cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-          LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD standup $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods $LLMDBENCH_CICD_METHOD"
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
+            LLMDBENCH_CMD="$LLMDBENCH_LENS_STANDUP_CMD"
+          else
+            LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD standup $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods $LLMDBENCH_CICD_METHOD"
+          fi
           max_attempts=$LLMDBENCH_CICD_STANDUP_ATTEMPTS
           for attempt in $(seq 1 "$max_attempts"); do
             echo "### Standup attempt ${attempt}/${max_attempts}"
             echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
             if eval "$LLMDBENCH_CMD"; then
+              if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "$LLMDBENCH_IS_DRY_RUN" != "true" ]]; then
+                lens_status="$RUNNER_TEMP/lens-status.json"
+                llmd -o json status "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" > "$lens_status"
+                if ! endpoint=$(jq -er '.inferenceEndpoint.url | strings | select(length > 0)' "$lens_status"); then
+                  echo "::error::Lens did not identify a unique inference endpoint"
+                  jq '{endpointFindings, endpointDetails}' "$lens_status" >&2
+                  exit 1
+                fi
+                echo "LLMDBENCH_EXTRA_RUN_OPERATION_CMD=$LLMDBENCH_EXTRA_RUN_OPERATION_CMD --endpoint-url $endpoint" >> "$GITHUB_ENV"
+              fi
               exit 0
             fi
             if [[ $attempt -lt $max_attempts ]]; then
@@ -1453,35 +1517,54 @@ jobs:
           if [[ $LLMDBENCH_CICD_CLEANUP == 'false' ]]; then
             exit 0
           fi
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
+            exit 0
+          fi
+          teardown_status=0
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "${{ steps.guide_standup.outcome }}" != "skipped" ]]; then
+            if llmd teardown "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes; then
+              :
+            else
+              teardown_status=$?
+            fi
+          fi
+
           HAS_LLMDBENCHMARK_VERSION=$(llmdbenchmark 2>&1 --version | grep '^llmdbenchmark:' | cut -d ':' -f 2 || true)
           if [[ -z $HAS_LLMDBENCHMARK_VERSION ]]; then
             echo "### llmdbenchmark was not even installed, will not attempt to teardown"
-            exit 0
+          else
+            cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
+            LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD  --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods $LLMDBENCH_CICD_METHOD"
+            echo "### $LLMDBENCH_CMD ###"
+            if $LLMDBENCH_CMD; then
+              :
+            else
+              teardown_status=1
+            fi
           fi
-          cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-          LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD  --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods $LLMDBENCH_CICD_METHOD"
-          echo "### $LLMDBENCH_CMD ###"
-          $LLMDBENCH_CMD
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
+          if [[ $teardown_status -ne 0 ]]; then
+            exit "$teardown_status"
+          fi
         shell: bash
 
-      - name: Upload llm-d-validate results
-        id: upload_llmdv
-        if: always() && steps.prepare_llmdv.outputs.runs_dir != ''
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.prepare_llmdv.outputs.artifact_name }}
-          path: ${{ steps.prepare_llmdv.outputs.runs_dir }}
-          if-no-files-found: warn
+#      - name: Upload llm-d-validate results
+#        id: upload_llmdv
+#        if: always() && steps.prepare_llmdv.outputs.runs_dir != ''
+#        continue-on-error: true
+#        timeout-minutes: 5
+#        uses: actions/upload-artifact@v7
+#        with:
+#          name: ${{ steps.prepare_llmdv.outputs.artifact_name }}
+#          path: ${{ steps.prepare_llmdv.outputs.runs_dir }}
+#          if-no-files-found: warn
 
-      - name: Report validation integration or upload problems
-        if: always() && (steps.prepare_llmdv.outcome == 'failure' || (steps.validate_llmdv.outcome == 'failure' && steps.validate_llmdv.outputs.verification_exit != '1') || (steps.finalize_llmdv.outcome == 'failure' && steps.finalize_llmdv.outputs.verification_exit != '1') || steps.upload_llmdv.outcome == 'failure')
+      - name: Report validation integration problems
+        if: always() && (steps.prepare_llmdv.outcome == 'failure' || (steps.validate_llmdv.outcome == 'failure' && steps.validate_llmdv.outputs.verification_exit != '1') || (steps.finalize_llmdv.outcome == 'failure' && steps.finalize_llmdv.outputs.verification_exit != '1'))
         continue-on-error: true
         run: |
-          echo '::warning::llmdv setup or artifact upload failed; this is not a guide verdict'
-          echo '- llmdv setup or artifact upload failed; see step logs. This is not a guide verdict.' >> "$GITHUB_STEP_SUMMARY"
+          echo '::warning::llmdv integration failed; this is not a guide verdict'
+          echo '- llmdv integration failed; see step logs. This is not a guide verdict.' >> "$GITHUB_STEP_SUMMARY"
         shell: bash
 
       - name: Debug info (on failure)
@@ -1495,27 +1578,24 @@ jobs:
           fi
         shell: bash
 
-      - name: Upload results to GCS
-        id: infra_upload_results_to_gcs
-        if: env.LLMDBENCH_CICD_TARGET != 'kind'
-        run: |
-          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
-            echo "Skipping data upload to bucket, due to \"dry-run\" mode activated"
-          else
-            cd "$LLMDBENCH_WORKSPACE"
-            REG_RESULTS=$(find . -name results | sed "s^/results$^^g" | cut -d '/' -f 2)
-            if [[ -n "$REG_RESULTS" && -d "$REG_RESULTS" ]]; then
-              find "$REG_RESULTS"/ -name run_metadata.yaml -exec sh -c 'echo "github_run_id: \"$2\"" >> "$1"' _ {} "${{ github.run_id }}" \;
-              echo "Uploading data from directory \"REG_RESULTS\" to \"$GCS_FULL_PATH\""
-              gcloud storage cp -r "$REG_RESULTS"/ "$GCS_FULL_PATH" || true
-              # Commenting out for now, this can be made into knob later.
-              #echo "Skipping data upload to official bucket, due to test in fork, instead uploading to igw_benchmark"
-              #gcloud storage cp -r $REG_RESULTS/ gs://igw-e2e-benchmark-results/tpu/$LLMDBENCH_CICD_SCENARIO || true
-            else
-              echo "### No benchmark results directory found to upload"
-            fi
-          fi
-        shell: bash
+#      - name: Upload results to GCS
+#        id: infra_upload_results_to_gcs
+#        if: env.LLMDBENCH_CICD_TARGET != 'kind'
+#        run: |
+#          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+#            echo "Skipping data upload to bucket, due to \"dry-run\" mode activated"
+#          else
+#            cd "$LLMDBENCH_WORKSPACE"
+#            REG_RESULTS=$(find . -name results | sed "s^/results$^^g" | cut -d '/' -f 2)
+#            if [[ -n "$REG_RESULTS" && -d "$REG_RESULTS" ]]; then
+#              find "$REG_RESULTS"/ -name run_metadata.yaml -exec sh -c 'echo "github_run_id: \"$2\"" >> "$1"' _ {} "${{ github.run_id }}" \;
+#              echo "Uploading data from directory \"REG_RESULTS\" to \"$GCS_FULL_PATH\""
+#              gcloud storage cp -r "$REG_RESULTS"/ "$GCS_FULL_PATH" || true
+#            else
+#              echo "### No benchmark results directory found to upload"
+#            fi
+#          fi
+#        shell: bash
 
       - name: Block waiting for Standalone baseline
         id: infra_block_waiting_for_standalone_baseline
@@ -1548,8 +1628,7 @@ jobs:
           exit 1
         shell: bash
 
-      # Gate after existing cleanup and benchmark uploads so a validation failure
-      # cannot suppress those steps. Collection/upload failure cannot erase a verdict.
+      # Gate after cleanup so a validation failure cannot suppress it.
       - name: Gate on the recorded validation verdict
         id: gate_llmdv
         if: always() && inputs.llmdv_blocking == 'true' && (steps.validate_llmdv.outputs.verification_exit == '1' || steps.finalize_llmdv.outputs.verification_exit == '1')
@@ -1579,6 +1658,7 @@ jobs:
                [ "${{ steps.prereq_set_gcs_full_path.outcome }}" = "failure" ] || \
                [ "${{ steps.prereq_prepare_repositories.outcome }}" = "failure" ] || \
                [ "${{ steps.prereq_install_llmdbenchmark.outcome }}" = "failure" ] || \
+               [ "${{ steps.prereq_install_lens.outcome }}" = "failure" ] || \
                [ "${{ steps.prereqs_apply_overrides_to_llmdbenchmark_scenarios.outcome }}" = "failure" ] || \
                [ "${{ steps.prereqs_set_harness_executable.outcome }}" = "failure" ] || \
                [ "${{ steps.prereqs_apply_overrides_to_kustomize_manifests.outcome }}" = "failure" ] || \
@@ -1596,7 +1676,6 @@ jobs:
                [ "${{ steps.infra_label_node_for_simulated_accelerators.outcome }}" = "failure" ] || \
                [ "${{ steps.infra_handle_namesace_and_secret.outcome }}" = "failure" ] || \
                [ "${{ steps.infra_model_download.outcome }}" = "failure" ] || \
-               [ "${{ steps.infra_upload_results_to_gcs.outcome }}" = "failure" ] || \
                [ "${{ steps.infra_block_waiting_for_standalone_baseline.outcome }}" = "failure" ]; then
             CATEGORY="infra"
           elif [ "${{ steps.prepare_checkout_code.outcome }}" = "failure" ] || \
