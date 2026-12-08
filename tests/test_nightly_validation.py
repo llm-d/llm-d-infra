@@ -126,6 +126,7 @@ llmd() {
                     "LLMDBENCH_CICD_NS": "smoke",
                     "LLMDBENCH_CICD_R": "pilot",
                     "LLMDBENCH_CICD_CLEANUP": "true",
+                    "LENS_INSTALL_OUTCOME": "success",
                 }
                 for script in (setup, standup, benchmark_run, teardown):
                     subprocess.run(
@@ -143,12 +144,84 @@ llmd() {
                     self.assertIn("run", invocations[1].split())
                     self.assertNotIn("--endpoint-url", invocations[1])
                 else:
-                    self.assertEqual(len(invocations), 5)
+                    self.assertEqual(len(invocations), 4)
                     self.assertEqual(invocations[1], "-o json status pilot --namespace smoke")
                     self.assertIn(" run ", invocations[2])
                     self.assertIn("--endpoint-url http://router:80", invocations[2])
-                    self.assertEqual(invocations[3], "teardown pilot --namespace smoke --yes")
-                    self.assertIn(" teardown ", invocations[4])
+                    self.assertEqual(invocations[3], "teardown --delete-harness pilot --namespace smoke --yes")
+
+    def test_lens_cleanup_falls_back_only_for_missing_inventory(self):
+        self.assertEqual(STEPS["prereq_install_lens"]["if"], "inputs.deployment_tool == 'lens'")
+        mocks = r'''
+llmd() {
+  printf '%s\n' "$*"
+  return "$MOCK_TEARDOWN_STATUS"
+}
+llmdbenchmark() {
+    printf 'llmdbenchmark %s\n' "$*"
+    return "$MOCK_LEGACY_STATUS"
+}
+kubectl() { :; }
+'''
+        for step_id in ("guide_teardown", "guide_teardown_again"):
+            cases = [
+                ("lens", "false", "true", "success", 0, 99, 0, True),
+                ("lens", "false", "true", "success", 6, 0, 0, True),
+                ("lens", "false", "true", "success", 6, 9, 9, True),
+                ("lens", "false", "true", "success", 5, 99, 5, True),
+                ("lens", "true", "true", "success", 6, 99, 0, False),
+                ("llmdbenchmark", "false", "true", "skipped", 0, 0, 0, True),
+                ("llmdbenchmark", "false", "true", "skipped", 0, 9, 9, True),
+                ("llmdbenchmark", "true", "true", "skipped", 0, 99, 0, False),
+            ]
+            if step_id == "guide_teardown_again":
+                cases.extend([
+                    ("lens", "false", "false", "success", 6, 99, 0, False),
+                    ("lens", "false", "true", "failure", 6, 99, 0, False),
+                    ("llmdbenchmark", "false", "false", "skipped", 0, 99, 0, False),
+                ])
+            for tool, dry_run, cleanup, install, cli_status, legacy_status, expected_status, called in cases:
+                with self.subTest(step=step_id, tool=tool, dry_run=dry_run, cleanup=cleanup, install=install,
+                                  status=cli_status, legacy_status=legacy_status):
+                    result = subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", mocks + STEPS[step_id]["run"]],
+                        env={
+                            **os.environ,
+                            "LLMDBENCH_CICD_NS": "smoke",
+                            "LLMDBENCH_CICD_R": "pilot",
+                            "LLMDBENCH_CICD_CLEANUP": cleanup,
+                            "LLMDBENCH_CICD_DEPLOYMENT_TOOL": tool,
+                            "LLMDBENCH_IS_DRY_RUN": dry_run,
+                            "LENS_INSTALL_OUTCOME": install,
+                            "LEGACY_INSTALL_OUTCOME": "success",
+                            "LEGACY_DEEP_CLEANING": "true",
+                            "LLMDBENCH_CICD_BENCHMARK_PATH": str(ROOT),
+                            "LLMDBENCH_CICD_SCENARIO_DIR": "guides",
+                            "LLMDBENCH_CICD_SCENARIO": "nested/scenario",
+                            "LLMDBENCH_CICD_DETECTED_MODEL": "Qwen/Qwen3-0.6B",
+                            "LLMDBENCH_CICD_GATEWAY_CLASS": "epponly",
+                            "LLMDBENCH_CICD_METHOD": "kustomize",
+                            "LLMDBENCH_EXTRA_CMD": "--non-admin --verbose",
+                            "MOCK_TEARDOWN_STATUS": str(cli_status),
+                            "MOCK_LEGACY_STATUS": str(legacy_status),
+                        },
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, expected_status, result.stderr)
+                    if called and cli_status == 6:
+                        self.assertEqual(tool, "lens")
+                    expected_calls = []
+                    if called and tool == "lens":
+                        expected_calls.append("teardown --delete-harness pilot --namespace smoke --yes")
+                        if cli_status == 6:
+                            expected_calls.append("### No Lens inventory; falling back to llmdbenchmark teardown")
+                    if called and (tool != "lens" or cli_status == 6):
+                        expected_calls.append(
+                            "llmdbenchmark --spec guides/nested-scenario --non-admin --verbose teardown "
+                            "--deep --models Qwen/Qwen3-0.6B --namespace smoke --release pilot "
+                            "--gateway-class epponly --methods kustomize"
+                        )
+                    self.assertEqual(result.stdout.splitlines(), expected_calls)
 
     def test_start_guards(self):
         values = {

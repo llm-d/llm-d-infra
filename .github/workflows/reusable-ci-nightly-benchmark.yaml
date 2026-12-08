@@ -12,7 +12,7 @@ on:
         description: 'llm-d-lens Git revision used by the Lens deployment path'
         required: false
         type: string
-        default: '684ca23d4d29ebc460552312266721d4f4838a05'
+        default: 'a0178456ffabd84b86f46366325aa095707880d3'
       scenario_dir:
         description: 'Directory housing the scenarios'
         required: false
@@ -62,6 +62,11 @@ on:
         description: 'Accelerator offloading connector (ONLY VALID FOR "kustomize" standup method)'
         required: false
         type: 'string'
+        default: ''
+      e2e_validate_args:
+        description: 'Extra args for e2e-validate.sh (e.g. --extra-validate tiered-prefix-cache)'
+        required: false
+        type: string
         default: ''
       cluster_name:
         description: 'Name of the cluster to be used (ONLY USED BY "GKE" provider, default is "llm-d-e2e-us-east5")'
@@ -244,7 +249,7 @@ on:
         default: 'false'
         type: 'string'
       deep_cleaning:
-        description: 'Delete everything, including namespace, during teardown'
+        description: 'Delete everything, including namespace, when using llmdbenchmark teardown'
         required: false
         default: 'false'
         type: 'string'
@@ -459,7 +464,6 @@ jobs:
       LLMDBENCH_CICD_TASKS: ${{ inputs.tasks }}
       LLMDBENCH_CICD_PRIORITY_CLASS: nightly-llm-d-cicd-critical
       LLMDBENCH_CICD_PERSISTENT_MODEL: ${{ inputs.persistent_model || 'false' }}
-      LLMDBENCH_CICD_DEEP_CLEANING: ${{ inputs.deep_cleaning || 'false' }}
       LLMDBENCH_CICD_ADMIN_PRIVILEGES: ${{ inputs.admin_privileges || 'false' }}
       LLMDBENCH_CICD_MATRIX_TYPE: ${{ inputs.matrix_type || 'nightly' }}
       LLMDBENCH_CICD_HARNESS_RESOURCES: ${{ inputs.harness_resources || '32/64Gi' }}
@@ -488,7 +492,7 @@ jobs:
 
       - name: Set up Python
         id: prepare_setup_python
-        uses: actions/setup-python@v7.1.0
+        uses: actions/setup-python@v7
         with:
           python-version: "3.14"
 
@@ -1121,7 +1125,6 @@ jobs:
           export LLMDBENCH_EXTRA_CMD=""
           export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD=""
           export LLMDBENCH_EXTRA_RUN_OPERATION_CMD=""
-          export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD=""
 
           if [[ "$LLMDBENCH_CICD_METHOD" == "kustomize" || "$LLMDBENCH_CICD_ADMIN_PRIVILEGES" == "false" ]]; then
             export LLMDBENCH_EXTRA_CMD="--non-admin $LLMDBENCH_EXTRA_CMD "
@@ -1168,14 +1171,9 @@ jobs:
           fi
           if [[ "$LLMDBENCH_MONITORING_ENABLED" == "false" ]]; then
             export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--no-monitoring $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
-            export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD "
-          fi
-          if [[ "$LLMDBENCH_CICD_DEEP_CLEANING" == "true" ]]; then
-            export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --deep"
           fi
           if [[ -n $LLMDBENCH_CICD_DETECTED_MODEL ]]; then
             export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--models $LLMDBENCH_CICD_DETECTED_MODEL $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
-            export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="--models $LLMDBENCH_CICD_DETECTED_MODEL $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD "
           fi
           if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
             lens_command=standup
@@ -1192,6 +1190,12 @@ jobs:
               --var "INFRA_PROVIDER=${LLMDBENCH_CICD_INFRA_PROVIDER:-base}"
               --var "MODEL=$LLMDBENCH_CICD_DETECTED_MODEL"
               --var "MONITORING=$LLMDBENCH_MONITORING_ENABLED")
+            if [[ -n "$LLMDBENCH_CICD_CONNECTOR" ]]; then
+              lens_args+=(--var "CONNECTOR=$LLMDBENCH_CICD_CONNECTOR")
+            fi
+            if [[ -n "$LLMDBENCH_CICD_OFFLOADING_TARGET" ]]; then
+              lens_args+=(--var "VARIANT=$LLMDBENCH_CICD_OFFLOADING_TARGET")
+            fi
             printf -v LLMDBENCH_LENS_STANDUP_CMD '%q ' llmd "$lens_command" "${lens_args[@]}"
             echo "### LLMDBENCH_LENS_STANDUP_CMD is \"$LLMDBENCH_LENS_STANDUP_CMD\""
             echo "LLMDBENCH_LENS_STANDUP_CMD=$LLMDBENCH_LENS_STANDUP_CMD" >> "$GITHUB_ENV"
@@ -1202,8 +1206,6 @@ jobs:
           echo "LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD=$LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD" >> "$GITHUB_ENV"
           echo "### LLMDBENCH_EXTRA_RUN_OPERATION_CMD is \"$LLMDBENCH_EXTRA_RUN_OPERATION_CMD\""
           echo "LLMDBENCH_EXTRA_RUN_OPERATION_CMD=$LLMDBENCH_EXTRA_RUN_OPERATION_CMD" >> "$GITHUB_ENV"
-          echo "### LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD is \"$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD\""
-          echo "LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD=$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD" >> "$GITHUB_ENV"
           LLMDBENCH_CICD_GATEWAY_CLASS="${LLMDBENCH_CICD_GATEWAY_CLASS//standalone/epponly}"
           export LLMDBENCH_CICD_GATEWAY_CLASS
           echo "LLMDBENCH_CICD_GATEWAY_CLASS is \"$LLMDBENCH_CICD_GATEWAY_CLASS\""
@@ -1212,11 +1214,35 @@ jobs:
 
       - name: Cleanup target cloud
         id: guide_teardown
+        env:
+          LEGACY_DEEP_CLEANING: ${{ inputs.deep_cleaning }}
         run: |
-          cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-          LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --release $LLMDBENCH_CICD_R --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --methods $LLMDBENCH_CICD_METHOD"
-          echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
-          eval "$LLMDBENCH_CMD"
+          if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
+            exit 0
+          fi
+          teardown_status=0
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
+            llmd teardown --delete-harness "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes || teardown_status=$?
+            if [[ $teardown_status -eq 6 ]]; then
+              echo '### No Lens inventory; falling back to llmdbenchmark teardown'
+            elif [[ $teardown_status -ne 0 ]]; then
+              exit "$teardown_status"
+            fi
+          fi
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" != "lens" || $teardown_status -eq 6 ]]; then
+            cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
+            read -r -a extra_args <<< "$LLMDBENCH_EXTRA_CMD"
+            teardown_args=()
+            if [[ "$LEGACY_DEEP_CLEANING" == "true" ]]; then
+              teardown_args+=(--deep)
+            fi
+            if [[ -n "$LLMDBENCH_CICD_DETECTED_MODEL" ]]; then
+              teardown_args+=(--models "$LLMDBENCH_CICD_DETECTED_MODEL")
+            fi
+            llmdbenchmark --spec "$LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-}" "${extra_args[@]}" \
+              teardown "${teardown_args[@]}" --namespace "$LLMDBENCH_CICD_NS" --release "$LLMDBENCH_CICD_R" \
+              --gateway-class "$LLMDBENCH_CICD_GATEWAY_CLASS" --methods "$LLMDBENCH_CICD_METHOD"
+          fi
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
         shell: bash
 
@@ -1283,6 +1309,23 @@ jobs:
           done
           echo "::error::Standup failed after ${max_attempts} attempts"
           exit 1
+        shell: bash
+
+      - name: Run E2E validation
+        id: e2e_validation
+        if: inputs.e2e_validate_args != '' && env.LLMDBENCH_IS_DRY_RUN != 'true'
+        timeout-minutes: 5
+        run: |
+          echo "Running E2E validation for $LLMDBENCH_CICD_SCENARIO..."
+          if [[ "$LLMDBENCH_CICD_GATEWAY_CLASS" == "epponly" ]]; then
+            guide_name="${LLMDBENCH_CICD_SCENARIO%/}"
+            export GATEWAY_HOST="${guide_name##*/}-epp"
+          fi
+          cd "$LLMDBENCH_CICD_REPO_PATH/.github/scripts/e2e"
+          ./e2e-validate.sh \
+            -n "$LLMDBENCH_CICD_NS" \
+            -m "$LLMDBENCH_CICD_DETECTED_MODEL" \
+            ${{ inputs.e2e_validate_args }}
         shell: bash
 
       - name: Debug info (on failure)
@@ -1485,37 +1528,43 @@ jobs:
       - name: Teardown
         id: guide_teardown_again
         if: always()
+        env:
+          LENS_INSTALL_OUTCOME: ${{ steps.prereq_install_lens.outcome }}
+          LEGACY_INSTALL_OUTCOME: ${{ steps.prereq_install_llmdbenchmark.outcome }}
+          LEGACY_DEEP_CLEANING: ${{ inputs.deep_cleaning }}
         run: |
-          if [[ $LLMDBENCH_CICD_CLEANUP == 'false' ]]; then
+          if [[ "$LLMDBENCH_CICD_CLEANUP" == "false" || "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
             exit 0
           fi
+          teardown_status=0
           if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
-            if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" || "${{ steps.guide_standup.outcome }}" == "skipped" ]]; then
+            if [[ "$LENS_INSTALL_OUTCOME" != "success" ]]; then
               exit 0
             fi
-            teardown_status=0
-            if llmd teardown "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes; then
-              :
-            else
-              teardown_status=$?
+            llmd teardown --delete-harness "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes || teardown_status=$?
+            if [[ $teardown_status -eq 6 ]]; then
+              echo '### No Lens inventory; falling back to llmdbenchmark teardown'
             fi
+          elif [[ "$LEGACY_INSTALL_OUTCOME" != "success" ]]; then
+            exit 0
           fi
-
-          HAS_LLMDBENCHMARK_VERSION=$(llmdbenchmark 2>&1 --version | grep '^llmdbenchmark:' | cut -d ':' -f 2 || true)
-          if [[ -z $HAS_LLMDBENCHMARK_VERSION ]]; then
-            echo "### llmdbenchmark was not even installed, will not attempt to teardown"
-          else
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" != "lens" || $teardown_status -eq 6 ]]; then
             cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-            LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD  --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods $LLMDBENCH_CICD_METHOD"
-            echo "### $LLMDBENCH_CMD ###"
-            if $LLMDBENCH_CMD; then
-              :
-            else
-              teardown_status=1
+            read -r -a extra_args <<< "$LLMDBENCH_EXTRA_CMD"
+            teardown_args=()
+            if [[ "$LEGACY_DEEP_CLEANING" == "true" ]]; then
+              teardown_args+=(--deep)
             fi
+            if [[ -n "$LLMDBENCH_CICD_DETECTED_MODEL" ]]; then
+              teardown_args+=(--models "$LLMDBENCH_CICD_DETECTED_MODEL")
+            fi
+            teardown_status=0
+            llmdbenchmark --spec "$LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-}" "${extra_args[@]}" \
+              teardown "${teardown_args[@]}" --namespace "$LLMDBENCH_CICD_NS" --release "$LLMDBENCH_CICD_R" \
+              --gateway-class "$LLMDBENCH_CICD_GATEWAY_CLASS" --methods "$LLMDBENCH_CICD_METHOD" || teardown_status=$?
           fi
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
-          if [[ ${teardown_status:-0} -ne 0 ]]; then
+          if [[ $teardown_status -ne 0 ]]; then
             exit "$teardown_status"
           fi
         shell: bash
@@ -1525,7 +1574,7 @@ jobs:
 #        if: always() && steps.prepare_llmdv.outputs.runs_dir != ''
 #        continue-on-error: true
 #        timeout-minutes: 5
-#        uses: actions/upload-artifact@v4
+#        uses: actions/upload-artifact@v7
 #        with:
 #          name: ${{ steps.prepare_llmdv.outputs.artifact_name }}
 #          path: ${{ steps.prepare_llmdv.outputs.runs_dir }}
@@ -1621,6 +1670,7 @@ jobs:
                [ "${{ steps.infra_check_accelerator_scheduling.outputs.insufficient }}" = "true" ]; then
             CATEGORY="capacity"
           elif [ "${{ steps.guide_standup.outcome }}" = "failure" ] || \
+               [ "${{ steps.e2e_validation.outcome }}" = "failure" ] || \
                [ "${{ steps.guide_teardown.outcome }}" = "failure" ] || \
                [ "${{ steps.guide_teardown_again.outcome }}" = "failure" ]; then
             CATEGORY="guide"
