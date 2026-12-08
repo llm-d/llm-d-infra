@@ -458,6 +458,7 @@ jobs:
       LLMDBENCH_IS_DRY_RUN: ${{ inputs.dry_run || 'false' }}
       LLMDBENCH_IS_VERBOSE: ${{ inputs.verbose || 'false' }}
       LLMDBENCH_MONITORING_ENABLED: ${{ inputs.monitoring_enabled || 'true' }}
+      LLMDBENCH_CICD_DEEP_CLEANING: ${{ inputs.deep_cleaning || 'false' }}
       LLMDBENCH_CICD_HARNESS: ${{ inputs.harness || 'inference-perf' }}
       LLMDBENCH_CICD_WORKLOAD: ${{ inputs.workload || 'sanity_random.yaml' }}
       LLMDBENCH_CICD_CLUSTER_CONFIG: ${{ inputs.cluster_config }}
@@ -1178,6 +1179,9 @@ jobs:
           if [[ "$LLMDBENCH_CICD_DEEP_CLEANING" == "true" ]]; then
             export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --deep"
           fi
+          if [[ "$LLMDBENCH_CICD_DEEP_CLEANING" == "true" ]]; then
+            export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --deep"
+          fi
           if [[ -n $LLMDBENCH_CICD_DETECTED_MODEL ]]; then
             export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--models $LLMDBENCH_CICD_DETECTED_MODEL $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
             export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="--models $LLMDBENCH_CICD_DETECTED_MODEL $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD "
@@ -1224,10 +1228,23 @@ jobs:
       - name: Cleanup target cloud
         id: guide_teardown
         run: |
-          cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-          LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --release $LLMDBENCH_CICD_R --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --methods $LLMDBENCH_CICD_METHOD"
-          echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
-          eval "$LLMDBENCH_CMD"
+          if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
+            exit 0
+          fi
+          teardown_status=0
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
+            llmd teardown --delete-harness "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes || teardown_status=$?
+            if [[ $teardown_status -eq 6 ]]; then
+              echo '### No Lens inventory; falling back to llmdbenchmark teardown'
+            elif [[ $teardown_status -ne 0 ]]; then
+              exit "$teardown_status"
+            fi
+          fi
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" != "lens" || $teardown_status -eq 6 ]]; then
+            cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
+            LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --release $LLMDBENCH_CICD_R --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --methods $LLMDBENCH_CICD_METHOD"
+            $LLMDBENCH_CMD
+          fi
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
         shell: bash
 
@@ -1513,33 +1530,44 @@ jobs:
       - name: Teardown
         id: guide_teardown_again
         if: always()
+        env:
+          LENS_INSTALL_OUTCOME: ${{ steps.prereq_install_lens.outcome }}
+          LEGACY_INSTALL_OUTCOME: ${{ steps.prereq_install_llmdbenchmark.outcome }}
         run: |
-          if [[ $LLMDBENCH_CICD_CLEANUP == 'false' ]]; then
-            exit 0
-          fi
-          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
+          if [[ "$LLMDBENCH_CICD_CLEANUP" == "false" || "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
             exit 0
           fi
           teardown_status=0
-          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" && "${{ steps.guide_standup.outcome }}" != "skipped" ]]; then
-            if llmd teardown "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes; then
-              :
-            else
-              teardown_status=$?
+          fallback_to_legacy=false
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
+            if [[ "$LENS_INSTALL_OUTCOME" != "success" ]]; then
+              exit 0
             fi
+            llmd teardown --delete-harness "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes || teardown_status=$?
+            if [[ $teardown_status -eq 6 ]]; then
+              echo '### No Lens inventory; falling back to llmdbenchmark teardown'
+              fallback_to_legacy=true
+              teardown_status=0
+            fi
+          elif [[ "$LEGACY_INSTALL_OUTCOME" != "success" ]]; then
+            exit 0
           fi
 
-          HAS_LLMDBENCHMARK_VERSION=$(llmdbenchmark 2>&1 --version | grep '^llmdbenchmark:' | cut -d ':' -f 2 || true)
-          if [[ -z $HAS_LLMDBENCHMARK_VERSION ]]; then
-            echo "### llmdbenchmark was not even installed, will not attempt to teardown"
-          else
+          if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" != "lens" || "$fallback_to_legacy" == "true" ]]; then
             cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-            LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD  --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods $LLMDBENCH_CICD_METHOD"
-            echo "### $LLMDBENCH_CMD ###"
-            if $LLMDBENCH_CMD; then
-              :
+            HAS_LLMDBENCHMARK_VERSION=$(llmdbenchmark 2>&1 --version | grep '^llmdbenchmark:' | cut -d ':' -f 2 || true)
+            if [[ -z $HAS_LLMDBENCHMARK_VERSION ]]; then
+              echo "### llmdbenchmark was not even installed, will not attempt to teardown"
+              if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
+                teardown_status=1
+              fi
             else
-              teardown_status=1
+              LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --release $LLMDBENCH_CICD_R --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --methods $LLMDBENCH_CICD_METHOD"
+              if $LLMDBENCH_CMD; then
+                :
+              else
+                teardown_status=$?
+              fi
             fi
           fi
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
