@@ -458,6 +458,7 @@ jobs:
       LLMDBENCH_IS_DRY_RUN: ${{ inputs.dry_run || 'false' }}
       LLMDBENCH_IS_VERBOSE: ${{ inputs.verbose || 'false' }}
       LLMDBENCH_MONITORING_ENABLED: ${{ inputs.monitoring_enabled || 'true' }}
+      LLMDBENCH_CICD_DEEP_CLEANING: ${{ inputs.deep_cleaning || 'false' }}
       LLMDBENCH_CICD_HARNESS: ${{ inputs.harness || 'inference-perf' }}
       LLMDBENCH_CICD_WORKLOAD: ${{ inputs.workload || 'sanity_random.yaml' }}
       LLMDBENCH_CICD_CLUSTER_CONFIG: ${{ inputs.cluster_config }}
@@ -1125,6 +1126,7 @@ jobs:
           export LLMDBENCH_EXTRA_CMD=""
           export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD=""
           export LLMDBENCH_EXTRA_RUN_OPERATION_CMD=""
+          export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD=""
 
           if [[ "$LLMDBENCH_CICD_METHOD" == "kustomize" || "$LLMDBENCH_CICD_ADMIN_PRIVILEGES" == "false" ]]; then
             export LLMDBENCH_EXTRA_CMD="--non-admin $LLMDBENCH_EXTRA_CMD "
@@ -1172,8 +1174,12 @@ jobs:
           if [[ "$LLMDBENCH_MONITORING_ENABLED" == "false" ]]; then
             export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--no-monitoring $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
           fi
+          if [[ "$LLMDBENCH_CICD_DEEP_CLEANING" == "true" ]]; then
+            export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --deep"
+          fi
           if [[ -n $LLMDBENCH_CICD_DETECTED_MODEL ]]; then
             export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--models $LLMDBENCH_CICD_DETECTED_MODEL $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
+            export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="--models $LLMDBENCH_CICD_DETECTED_MODEL $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD "
           fi
           if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" == "lens" ]]; then
             lens_command=standup
@@ -1206,6 +1212,8 @@ jobs:
           echo "LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD=$LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD" >> "$GITHUB_ENV"
           echo "### LLMDBENCH_EXTRA_RUN_OPERATION_CMD is \"$LLMDBENCH_EXTRA_RUN_OPERATION_CMD\""
           echo "LLMDBENCH_EXTRA_RUN_OPERATION_CMD=$LLMDBENCH_EXTRA_RUN_OPERATION_CMD" >> "$GITHUB_ENV"
+          echo "### LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD is \"$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD\""
+          echo "LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD=$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD" >> "$GITHUB_ENV"
           LLMDBENCH_CICD_GATEWAY_CLASS="${LLMDBENCH_CICD_GATEWAY_CLASS//standalone/epponly}"
           export LLMDBENCH_CICD_GATEWAY_CLASS
           echo "LLMDBENCH_CICD_GATEWAY_CLASS is \"$LLMDBENCH_CICD_GATEWAY_CLASS\""
@@ -1214,8 +1222,6 @@ jobs:
 
       - name: Cleanup target cloud
         id: guide_teardown
-        env:
-          LEGACY_DEEP_CLEANING: ${{ inputs.deep_cleaning }}
         run: |
           if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
             exit 0
@@ -1231,17 +1237,8 @@ jobs:
           fi
           if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" != "lens" || $teardown_status -eq 6 ]]; then
             cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-            read -r -a extra_args <<< "$LLMDBENCH_EXTRA_CMD"
-            teardown_args=()
-            if [[ "$LEGACY_DEEP_CLEANING" == "true" ]]; then
-              teardown_args+=(--deep)
-            fi
-            if [[ -n "$LLMDBENCH_CICD_DETECTED_MODEL" ]]; then
-              teardown_args+=(--models "$LLMDBENCH_CICD_DETECTED_MODEL")
-            fi
-            llmdbenchmark --spec "$LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-}" "${extra_args[@]}" \
-              teardown "${teardown_args[@]}" --namespace "$LLMDBENCH_CICD_NS" --release "$LLMDBENCH_CICD_R" \
-              --gateway-class "$LLMDBENCH_CICD_GATEWAY_CLASS" --methods "$LLMDBENCH_CICD_METHOD"
+            LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --release $LLMDBENCH_CICD_R --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --methods $LLMDBENCH_CICD_METHOD"
+            $LLMDBENCH_CMD
           fi
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
         shell: bash
@@ -1531,7 +1528,6 @@ jobs:
         env:
           LENS_INSTALL_OUTCOME: ${{ steps.prereq_install_lens.outcome }}
           LEGACY_INSTALL_OUTCOME: ${{ steps.prereq_install_llmdbenchmark.outcome }}
-          LEGACY_DEEP_CLEANING: ${{ inputs.deep_cleaning }}
         run: |
           if [[ "$LLMDBENCH_CICD_CLEANUP" == "false" || "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
             exit 0
@@ -1550,18 +1546,9 @@ jobs:
           fi
           if [[ "$LLMDBENCH_CICD_DEPLOYMENT_TOOL" != "lens" || $teardown_status -eq 6 ]]; then
             cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-            read -r -a extra_args <<< "$LLMDBENCH_EXTRA_CMD"
-            teardown_args=()
-            if [[ "$LEGACY_DEEP_CLEANING" == "true" ]]; then
-              teardown_args+=(--deep)
-            fi
-            if [[ -n "$LLMDBENCH_CICD_DETECTED_MODEL" ]]; then
-              teardown_args+=(--models "$LLMDBENCH_CICD_DETECTED_MODEL")
-            fi
             teardown_status=0
-            llmdbenchmark --spec "$LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-}" "${extra_args[@]}" \
-              teardown "${teardown_args[@]}" --namespace "$LLMDBENCH_CICD_NS" --release "$LLMDBENCH_CICD_R" \
-              --gateway-class "$LLMDBENCH_CICD_GATEWAY_CLASS" --methods "$LLMDBENCH_CICD_METHOD" || teardown_status=$?
+            LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --release $LLMDBENCH_CICD_R --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --methods $LLMDBENCH_CICD_METHOD"
+            $LLMDBENCH_CMD || teardown_status=$?
           fi
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
           if [[ $teardown_status -ne 0 ]]; then

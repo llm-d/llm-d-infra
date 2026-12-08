@@ -126,6 +126,7 @@ llmd() {
                     "LLMDBENCH_CICD_NS": "smoke",
                     "LLMDBENCH_CICD_R": "pilot",
                     "LLMDBENCH_CICD_CLEANUP": "true",
+                    "LLMDBENCH_CICD_DEEP_CLEANING": "true",
                     "LENS_INSTALL_OUTCOME": "success",
                 }
                 for script in (setup, standup, benchmark_run, teardown):
@@ -134,6 +135,8 @@ llmd() {
                         env=env, check=True, capture_output=True, text=True,
                     )
                     env.update(line.split("=", 1) for line in github_env.read_text().splitlines())
+                self.assertEqual(env["LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD"].split(),
+                                 ["--models", "Qwen/Qwen3-0.6B", "--deep"])
                 invocations = calls.read_text().splitlines()
                 self.assertTrue(invocations[0].startswith(f"{verb} guides/optimized-baseline "))
                 self.assertIn("--var INFRA_PROVIDER=base", invocations[0])
@@ -194,7 +197,7 @@ kubectl() { :; }
                             "LLMDBENCH_IS_DRY_RUN": dry_run,
                             "LENS_INSTALL_OUTCOME": install,
                             "LEGACY_INSTALL_OUTCOME": "success",
-                            "LEGACY_DEEP_CLEANING": "true",
+                            "LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD": "--models Qwen/Qwen3-0.6B --deep",
                             "LLMDBENCH_CICD_BENCHMARK_PATH": str(ROOT),
                             "LLMDBENCH_CICD_SCENARIO_DIR": "guides",
                             "LLMDBENCH_CICD_SCENARIO": "nested/scenario",
@@ -218,7 +221,7 @@ kubectl() { :; }
                     if called and (tool != "lens" or cli_status == 6):
                         expected_calls.append(
                             "llmdbenchmark --spec guides/nested-scenario --non-admin --verbose teardown "
-                            "--deep --models Qwen/Qwen3-0.6B --namespace smoke --release pilot "
+                            "--models Qwen/Qwen3-0.6B --deep --namespace smoke --release pilot "
                             "--gateway-class epponly --methods kustomize"
                         )
                     self.assertEqual(result.stdout.splitlines(), expected_calls)
