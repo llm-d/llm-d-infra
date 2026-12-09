@@ -1,0 +1,115 @@
+name: Release plan (dry run)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: >-
+          Release tag (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N)
+        required: true
+        type: string
+      dry_run:
+        description: 'Resolve and report the wave without changing repositories'
+        required: true
+        default: true
+        type: boolean
+      infra_ref:
+        description: >-
+          llm-d-infra branch, tag, or commit containing the manifest
+        required: true
+        default: main
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        description: >-
+          Release tag (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N)
+        required: true
+        type: string
+      dry_run:
+        description: 'Resolve and report the wave without changing repositories'
+        required: false
+        default: true
+        type: boolean
+      infra_ref:
+        description: 'Reviewed llm-d-infra commit containing the manifest'
+        required: true
+        type: string
+    outputs:
+      plan_json:
+        description: 'Immutable release plan as compact JSON'
+        value: ${{ jobs.plan.outputs.plan_json }}
+      plan_sha256:
+        description: 'SHA-256 identity of the immutable plan'
+        value: ${{ jobs.plan.outputs.plan_sha256 }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-plan-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Resolve immutable release plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      plan_json: ${{ steps.plan.outputs.plan_json }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
+    steps:
+      - name: Enforce dry-run prototype boundary
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          echo '::error::The prototype supports dry-run mode only.'
+          exit 1
+
+      # For a cross-repository reusable workflow, an ordinary checkout selects
+      # the caller. Select llm-d-infra explicitly and record the resolved commit
+      # in the generated plan.
+      - name: Checkout release infrastructure
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: llm-d/llm-d-infra
+          ref: ${{ inputs.infra_ref }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install planner dependency
+        run: python -m pip install 'PyYAML==6.0.3'
+
+      - name: Resolve manifest revision
+        id: manifest
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build dry-run release plan
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MANIFEST_SHA: ${{ steps.manifest.outputs.sha }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          python scripts/release_plan.py \
+            --manifest release/config/train.yaml \
+            --manifest-sha "$MANIFEST_SHA" \
+            --version "$RELEASE_VERSION" \
+            --dry-run \
+            --output release-plan.json \
+            --checksum-output release-plan.sha256 \
+            --github-summary "$GITHUB_STEP_SUMMARY" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload immutable release plan
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-plan-${{ inputs.version }}
+          path: |
+            release-plan.json
+            release-plan.sha256
+          if-no-files-found: error
+          retention-days: 30

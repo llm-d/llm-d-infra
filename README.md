@@ -19,6 +19,14 @@ This repo provides [reusable GitHub Actions workflows](https://docs.github.com/e
 | `reusable-unstale.yaml` | Remove stale/rotten labels on activity | `issues` + `issue_comment` |
 | `reusable-signed-commits.yaml` | Enforce signed/DCO commits | `pull_request_target` |
 | `reusable-non-main-gatekeeper.yaml` | Block PRs to non-main branches | `pull_request` |
+| `reusable-release-plan.yaml` | Resolve an immutable, side-effect-free release plan | `workflow_dispatch` or `workflow_call` |
+
+### Release control plane prototype
+
+The [release control plane design](docs/release-control-plane.md) starts with a
+dry-run planner. It validates the contract-shaped train manifest, resolves each
+participating repository to an exact commit SHA, and uploads a dependency-ordered
+plan without creating tags or dispatching another repository.
 
 ### Nightly router validation
 
