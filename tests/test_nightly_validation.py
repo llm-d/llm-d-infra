@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -34,6 +35,30 @@ def expression(source, values, cancelled=False):
 def render(source, values):
     return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda m: values.get(m[1], ""), source)
 
+
+def normalize_cli_command(command):
+    arguments = shlex.split(command)
+    positionals = []
+    options = []
+    boolean_options = {"--deep", "--non-admin", "--verbose"}
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument.startswith("--"):
+            if "=" in argument:
+                option, value = argument.split("=", 1)
+                options.append((option, value))
+                index += 1
+            elif argument in boolean_options:
+                options.append((argument, None))
+                index += 1
+            else:
+                options.append((argument, arguments[index + 1]))
+                index += 2
+        else:
+            positionals.append(argument)
+            index += 1
+    return tuple(positionals), tuple(sorted(options))
 
 class WorkflowTests(unittest.TestCase):
     def test_disabled_defaults(self):
@@ -302,10 +327,15 @@ kubectl() { echo "clean PVC"; }
                         )
                     if called and (expected_status == 0 or (tool == "lens" and step_id == "guide_teardown_again")):
                         expected_calls.append("clean PVC")
+                    actual_calls = [
+                        line for line in result.stdout.splitlines()
+                        if not line.startswith("### ") or line.startswith("### No Lens inventory")
+                    ]
                     self.assertEqual(
-                        [line for line in result.stdout.splitlines()
-                         if not line.startswith("### ") or line.startswith("### No Lens inventory")],
-                        expected_calls,
+                        [normalize_cli_command(call) if call.startswith("llmdbenchmark ") else call
+                         for call in actual_calls],
+                        [normalize_cli_command(call) if call.startswith("llmdbenchmark ") else call
+                         for call in expected_calls],
                     )
 
     def test_start_guards(self):
