@@ -922,8 +922,13 @@ jobs:
         env:
           LENS_REF: ${{ inputs.lens_ref }}
         run: |
-          pip install "git+https://github.com/llm-d-incubation/llm-d-lens.git@$LENS_REF#subdirectory=apps/lens"
-          llmd --help
+          lens_dir=$(mktemp -d "$RUNNER_TEMP/llmd-lens.XXXXXX")
+          python3 -m venv "$lens_dir/venv"
+          "$lens_dir/venv/bin/python" -m pip install "git+https://github.com/llm-d-incubation/llm-d-lens.git@$LENS_REF#subdirectory=apps/lens"
+          # Expose only llmd, leaving the runner's Python and pip on PATH.
+          mkdir "$lens_dir/bin"
+          ln -s "$lens_dir/venv/bin/llmd" "$lens_dir/bin/llmd"
+          echo "$lens_dir/bin" >> "$GITHUB_PATH"
           echo "LLMD_STATE_DIR=$RUNNER_TEMP/llmd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
         shell: bash
 

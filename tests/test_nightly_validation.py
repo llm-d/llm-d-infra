@@ -175,6 +175,55 @@ llmd() {
             extra_run = dict(line.split("=", 1) for line in github_env.read_text().splitlines())
             self.assertIn("--no-prism", extra_run["LLMDBENCH_EXTRA_RUN_OPERATION_CMD"].split())
 
+    def test_lens_install_uses_isolated_cli(self):
+        setup = STEPS["prereq_install_lens"]["run"]
+        mocks = r'''
+python3() {
+    [[ "$1 $2" == "-m venv" ]] || return 9
+    mkdir -p "$3/bin"
+    cp "$MOCK_BIN/python" "$3/bin/python"
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mock_bin = root / "mock-bin"
+            mock_bin.mkdir()
+            python = mock_bin / "python"
+            python.write_text(r'''#!/bin/bash
+set -e
+[[ "$*" == "-m pip install git+https://github.com/llm-d-incubation/llm-d-lens.git@test-ref#subdirectory=apps/lens" ]]
+cp "$MOCK_BIN/new-llmd" "${0%/*}/llmd"
+''')
+            stale_cli = mock_bin / "llmd"
+            stale_cli.write_text("#!/bin/bash\nexit 2\n")
+            new_cli = mock_bin / "new-llmd"
+            new_cli.write_text('#!/bin/bash\n[[ "$*" == "teardown --delete-harness" ]]\n')
+            for executable in (python, stale_cli, new_cli):
+                executable.chmod(0o755)
+            github_path = root / "path"
+            env = {
+                **os.environ,
+                "PATH": f"{mock_bin}:{os.environ['PATH']}",
+                "MOCK_BIN": str(mock_bin),
+                "LENS_REF": "test-ref",
+                "RUNNER_TEMP": directory,
+                "GITHUB_PATH": str(github_path),
+                "GITHUB_ENV": str(root / "env"),
+            }
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", mocks + setup],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            cli_dir = Path(github_path.read_text().strip())
+            self.assertEqual(list(cli_dir.iterdir()), [cli_dir / "llmd"])
+            result = subprocess.run(
+                ["llmd", "teardown", "--delete-harness"],
+                env={**env, "PATH": f"{cli_dir}:{env['PATH']}"},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_cleanup_routes_by_deployment_tool(self):
         self.assertEqual(STEPS["prereq_install_lens"]["if"], "inputs.deployment_tool == 'lens'")
         mocks = r'''
