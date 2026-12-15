@@ -13,12 +13,15 @@ flowchart LR
     caller --> planner[Reusable planner in llm-d-infra]
     manifest[train.yaml] --> planner
     planner --> plan[Immutable release plan]
-    plan --> rehearsal[Per-repo dry runs]
-    rehearsal --> approval[Protected approval]
+    plan --> rehearsal[Central rehearsal dispatcher]
+    rehearsal --> gateway[Batch Gateway ci-release.yaml]
+    gateway --> evidence[Artifact and dependency evidence]
+    evidence --> state[Central release-status.json]
+    state --> approval[Protected approval]
     approval --> dispatcher[Tag dispatcher]
     dispatcher --> repos[Participating repositories]
-    repos --> evidence[Artifact and dependency evidence]
-    evidence --> state[Wave state and safe resume]
+    repos --> releaseEvidence[Published artifact evidence]
+    releaseEvidence --> recovery[Wave state and safe resume]
 ```
 
 - `llm-d-infra` owns the train manifest, plan generation, dispatch policy,
@@ -51,18 +54,59 @@ between those sources: the contract example gives `llm-d-async` a chart that
 the matrix does not list, while the matrix observes router provenance that the
 contract example omits.
 
+## Phase 2: Batch Gateway vertical slice
+
+The first end-to-end prototype keeps the central policy generic while limiting
+execution to one reviewed pilot repository.
+
+1. An operator starts `.github/workflows/release-rehearsal.yaml` with a version
+   and reviewed `llm-d-infra` ref.
+2. The existing reusable planner resolves the full eight-repository train and
+   uploads its immutable plan. The manifest contract remains limited to
+   `name`, `artifacts`, and `depends_on`.
+3. The dispatcher creates a short-lived GitHub App token scoped only to Batch
+   Gateway and the Actions permission.
+4. `scripts/release_dispatch.py` verifies the plan hash and calls the standard
+   `.github/workflows/ci-release.yaml` entry point in Batch Gateway with the
+   planned version, exact source SHA, plan SHA-256, and `dry_run=true`.
+5. GitHub returns the exact workflow-run ID. The dispatcher monitors only that
+   run, downloads its rehearsal bundle, and verifies that
+   `release-evidence.json` matches the plan and run URL.
+6. The central workflow uploads `release-status.json` plus the repository's
+   evidence bundle. A complete record is `verified`; a record with missing
+   image digests is explicitly `verified-with-gaps` rather than being reported
+   as complete.
+
+The repository workflow rehearses the same binary, image, and chart build graph
+used by a tagged release, but its dry-run path has read-only permissions and no
+registry login or publishing steps. The central prototype never creates a tag.
+
+### GitHub App configuration
+
+The pilot requires a GitHub App installed on `llm-d/llm-d-batch-gateway` with
+the repository **Actions: read and write** permission. Configure the App ID as
+the `LLM_D_RELEASE_APP_ID` Actions variable and its private key as
+the `LLM_D_RELEASE_APP_PRIVATE_KEY` Actions secret in `llm-d-infra`. The token
+is limited to the pilot repository and is revoked after the dispatcher job.
+
+The Batch Gateway `ci-release.yaml` workflow must be present on its `main`
+branch before the central rehearsal can be run. The pilot stops monitoring
+after 50 minutes so the entire dispatch-and-verification sequence remains
+inside the GitHub App installation token's one-hour lifetime.
+
 ## Planned implementation phases
 
-### Phase 2: per-repository rehearsal
+### Phase 3: expand rehearsal coverage
 
-- Add or adapt one publishing workflow per participating repository.
-- Add `workflow_dispatch` inputs for `version` and `dry_run`.
-- Run the same build and verification graph as the tag path, skipping only the
-  publishing step during a dry run.
-- Emit a machine-readable release record containing source SHA, exact artifact
-  names and digests, SBOM/provenance references, and workflow-run identity.
+- Adapt two or three more pilot repositories to the standard
+  `.github/workflows/ci-release.yaml` entry point.
+- Run the same build and verification graph as each repository's tag path,
+  skipping only publishing during dry runs.
+- Extend the central dispatcher to honor dependency waves and produce one
+  combined status report while preserving exact run IDs and plan-bound
+  evidence for every repository.
 
-### Phase 3: protected tag dispatch and recovery
+### Phase 4: protected tag dispatch and recovery
 
 - Authenticate with a short-lived, repository-scoped GitHub App token.
 - Require a protected environment approval bound to the plan SHA-256.
@@ -73,7 +117,7 @@ contract example omits.
 - Verify dependency pins before dispatching a dependent repository and verify
   all declared artifacts after the wave.
 
-### Phase 4: llm-d front door
+### Phase 5: llm-d front door
 
 Add a thin caller in `llm-d/.github/workflows/` that invokes the reviewed
 reusable workflow from `llm-d-infra` by immutable commit SHA and passes the same
