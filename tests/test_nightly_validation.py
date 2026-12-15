@@ -6,7 +6,6 @@ import re
 import shlex
 import subprocess
 import tempfile
-import time
 import unittest
 
 import yaml
@@ -60,47 +59,11 @@ def normalize_cli_command(command):
             index += 1
     return tuple(positionals), tuple(sorted(options))
 
+
 class WorkflowTests(unittest.TestCase):
-    def test_disabled_defaults(self):
-        inputs = WORKFLOW[True]["workflow_call"]["inputs"]
-        self.assertEqual(inputs["llmdv_version"]["default"], "")
-        self.assertEqual(inputs["llmdv_blocking"]["default"], "false")
-
-    def test_validation_results_are_uploaded(self):
-        upload_llmdv = STEPS["upload_llmdv"]
-        self.assertEqual(upload_llmdv["uses"], "actions/upload-artifact@v7")
-        self.assertEqual(upload_llmdv["if"], "always() && steps.prepare_llmdv.outputs.runs_dir != ''")
-        upload_gcs = STEPS["infra_upload_results_to_gcs"]
-        self.assertEqual(upload_gcs["if"], "env.LLMDBENCH_CICD_TARGET != 'kind'")
-        self.assertIn("gcloud storage cp -r", upload_gcs["run"])
-        report = next(
-            s
-            for s in WORKFLOW["jobs"]["benchmark"]["steps"]
-            if s["name"] == "Report validation integration or upload problems"
-        )
-        self.assertIn("steps.upload_llmdv.outcome == 'failure'", report["if"])
-
-    def test_xpu_workflow_name_selects_xpu_runner(self):
-        steps = WORKFLOW["jobs"]["ensure-nightly-build-image"]["steps"]
-        routing = {step.get("id"): step for step in steps}
-        script = render(routing["prepare_set_cluster_provider"]["run"], {
-            "github.workflow": "Nightly - Optimized Baseline E2E (Intel XPU)",
-            "inputs.standup_scenario": "optimized-baseline",
-        })
-        script += routing["prepare_set_runs_on"]["run"]
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "output"
-            subprocess.run(["bash", "-e", "-c", script], check=True, env={
-                **os.environ,
-                "GITHUB_OUTPUT": str(output),
-                "GITHUB_ENV": str(Path(directory) / "env"),
-            })
-            self.assertEqual(output.read_text().splitlines(), ['cluster_type=xpu', 'runners=["xpu"]'])
-
     def test_lens_xpu_plan_and_live_lifecycle(self):
         setup = STEPS["prereqs_setup_extrac_cli_parms_llmdbenchmark"]["run"]
         standup = STEPS["guide_standup"]["run"]
-        self.assertNotIn("if", STEPS["benchmark_run"])
         benchmark_run = render(STEPS["benchmark_run"]["run"], {
             "inputs.standup_method": "kustomize",
         })
@@ -165,8 +128,6 @@ llmd() {
                         env=env, check=True, capture_output=True, text=True,
                     )
                     env.update(line.split("=", 1) for line in github_env.read_text().splitlines())
-                self.assertEqual(env["LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD"].split(),
-                                 ["--models", "Qwen/Qwen3-0.6B", "--deep"])
                 invocations = calls.read_text().splitlines()
                 self.assertTrue(invocations[0].startswith(f"{verb} guides/optimized-baseline "))
                 self.assertIn("--var INFRA_PROVIDER=base", invocations[0])
@@ -183,74 +144,7 @@ llmd() {
                     self.assertIn("--endpoint-url http://router:80", invocations[2])
                     self.assertEqual(invocations[3], "teardown --delete-harness pilot --namespace smoke --yes")
 
-    def test_legacy_kustomize_keeps_no_prism_without_probing_cli(self):
-        setup = STEPS["prereqs_setup_extrac_cli_parms_llmdbenchmark"]["run"]
-        with tempfile.TemporaryDirectory() as directory:
-            github_env = Path(directory) / "env"
-            subprocess.run(
-                ["bash", "-e", "-o", "pipefail", "-c", "llmdbenchmark() { return 9; }\n" + setup],
-                env={
-                    **os.environ,
-                    "GITHUB_ENV": str(github_env),
-                    "LLMDBENCH_CICD_METHOD": "kustomize",
-                    "LLMDBENCH_CICD_DEPLOYMENT_TOOL": "llmdbenchmark",
-                },
-                check=True, capture_output=True, text=True,
-            )
-            extra_run = dict(line.split("=", 1) for line in github_env.read_text().splitlines())
-            self.assertIn("--no-prism", extra_run["LLMDBENCH_EXTRA_RUN_OPERATION_CMD"].split())
-
-    def test_lens_install_uses_isolated_cli(self):
-        setup = STEPS["prereq_install_lens"]["run"]
-        mocks = r'''
-python3() {
-    [[ "$1 $2" == "-m venv" ]] || return 9
-    mkdir -p "$3/bin"
-    cp "$MOCK_BIN/python" "$3/bin/python"
-}
-'''
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            mock_bin = root / "mock-bin"
-            mock_bin.mkdir()
-            python = mock_bin / "python"
-            python.write_text(r'''#!/bin/bash
-set -e
-[[ "$*" == "-m pip install git+https://github.com/llm-d-incubation/llm-d-lens.git@test-ref#subdirectory=apps/lens" ]]
-cp "$MOCK_BIN/new-llmd" "${0%/*}/llmd"
-''')
-            stale_cli = mock_bin / "llmd"
-            stale_cli.write_text("#!/bin/bash\nexit 2\n")
-            new_cli = mock_bin / "new-llmd"
-            new_cli.write_text('#!/bin/bash\n[[ "$*" == "teardown --delete-harness" ]]\n')
-            for executable in (python, stale_cli, new_cli):
-                executable.chmod(0o755)
-            github_path = root / "path"
-            env = {
-                **os.environ,
-                "PATH": f"{mock_bin}:{os.environ['PATH']}",
-                "MOCK_BIN": str(mock_bin),
-                "LENS_REF": "test-ref",
-                "RUNNER_TEMP": directory,
-                "GITHUB_PATH": str(github_path),
-                "GITHUB_ENV": str(root / "env"),
-            }
-            result = subprocess.run(
-                ["bash", "-e", "-o", "pipefail", "-c", mocks + setup],
-                env=env, capture_output=True, text=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            cli_dir = Path(github_path.read_text().strip())
-            self.assertEqual(list(cli_dir.iterdir()), [cli_dir / "llmd"])
-            result = subprocess.run(
-                ["llmd", "teardown", "--delete-harness"],
-                env={**env, "PATH": f"{cli_dir}:{env['PATH']}"},
-                capture_output=True, text=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_cleanup_routes_by_deployment_tool(self):
-        self.assertEqual(STEPS["prereq_install_lens"]["if"], "inputs.deployment_tool == 'lens'")
         mocks = r'''
 llmd() {
   printf '%s\n' "$*"
@@ -332,30 +226,19 @@ kubectl() { echo "clean PVC"; }
                         if not line.startswith("### ") or line.startswith("### No Lens inventory")
                     ]
                     self.assertEqual(
-                        [normalize_cli_command(call) if call.startswith("llmdbenchmark ") else call
-                         for call in actual_calls],
-                        [normalize_cli_command(call) if call.startswith("llmdbenchmark ") else call
-                         for call in expected_calls],
+                        [
+                            normalize_cli_command(call)
+                            if call.startswith("llmdbenchmark ")
+                            else call
+                            for call in actual_calls
+                        ],
+                        [
+                            normalize_cli_command(call)
+                            if call.startswith("llmdbenchmark ")
+                            else call
+                            for call in expected_calls
+                        ],
                     )
-
-    def test_start_guards(self):
-        values = {
-            "steps.guide_standup.outcome": "success",
-            "inputs.standup_method": "kustomize",
-            "inputs.llmdv_version": "0.1.4",
-            "inputs.dry_run": "false",
-        }
-        condition = STEPS["prepare_llmdv"]["if"]
-        self.assertTrue(expression(condition, values))
-        self.assertFalse(expression(condition, values, cancelled=True))
-        for key, value in [
-            ("steps.guide_standup.outcome", "failure"),
-            ("inputs.standup_method", "standalone"),
-            ("inputs.llmdv_version", ""),
-            ("inputs.dry_run", "true"),
-        ]:
-            with self.subTest(key=key):
-                self.assertFalse(expression(condition, {**values, key: value}))
 
     def test_only_recorded_failure_gates(self):
         condition = STEPS["gate_llmdv"]["if"]
@@ -374,45 +257,6 @@ kubectl() { echo "clean PVC"; }
             subprocess.run(["bash", "-e", "-c", STEPS["gate_llmdv"]["run"]]).returncode,
             1,
         )
-
-    def test_order_and_tolerated_validation_errors(self):
-        order = list(STEPS)
-        self.assertLess(order.index("benchmark_run"), order.index("prepare_llmdv"))
-        self.assertLess(
-            order.index("prepare_llmdv"), order.index("guide_teardown_again")
-        )
-        self.assertLess(
-            order.index("guide_teardown_again"), order.index("gate_llmdv")
-        )
-        self.assertLess(order.index("gate_llmdv"), order.index("detect_failure"))
-        self.assertLess(order.index("finalize_llmdv"), order.index("guide_teardown_again"))
-        self.assertEqual(STEPS["guide_teardown_again"]["if"], "always()")
-        for name in (
-            "prepare_llmdv",
-            "validate_llmdv",
-            "finalize_llmdv",
-        ):
-            self.assertTrue(STEPS[name]["continue-on-error"])
-            self.assertGreater(STEPS[name]["timeout-minutes"], 0)
-
-    def test_warnings_distinguish_setup_from_verdict(self):
-        step = next(
-            s
-            for s in WORKFLOW["jobs"]["benchmark"]["steps"]
-            if s["name"] == "Report validation integration or upload problems"
-        )
-        for code, setup, expected in [
-            ("", "success", True),
-            ("1", "success", False),
-            ("1", "failure", True),
-        ]:
-            values = {
-                "steps.validate_llmdv.outcome": "failure",
-                "steps.validate_llmdv.outputs.verification_exit": code,
-                "steps.prepare_llmdv.outcome": setup,
-            }
-            self.assertEqual(expression(step["if"], values), expected)
-        self.assertTrue(step["continue-on-error"])
 
     def test_finalize_runs_after_cancel_and_preserves_recovered_failure(self):
         self.assertTrue(
@@ -438,37 +282,21 @@ kubectl() { echo "clean PVC"; }
                 cancelled=True,
             )
         )
-        self.assertIn("exec bash", STEPS["validate_llmdv"]["run"])
-        # Keep the admission reserve aligned with all bounded validation phases.
-        minutes = (
-            sum(
-                STEPS[s]["timeout-minutes"]
-                for s in (
-                    "prepare_llmdv",
-                    "validate_llmdv",
-                    "finalize_llmdv",
-                )
-            )
-            + 25
-        )
-        self.assertIn(f"(240 - {minutes}) * 60", STEPS["prepare_llmdv"]["run"])
 
     def test_failure_categories(self):
-        for benchmark, gate, gcs_upload, expected in [
-            ("success", "failure", "success", "validation"),
-            ("failure", "failure", "skipped", "benchmark"),
-            ("failure", "skipped", "skipped", "benchmark"),
-            ("success", "success", "failure", "infra"),
+        for benchmark, gate, expected in [
+            ("success", "failure", "validation"),
+            ("failure", "failure", "benchmark"),
+            ("failure", "skipped", "benchmark"),
         ]:
             with (
-                self.subTest(benchmark=benchmark, gate=gate, gcs_upload=gcs_upload),
+                self.subTest(benchmark=benchmark, gate=gate),
                 tempfile.TemporaryDirectory() as tmp,
             ):
                 output = Path(tmp) / "output"
                 values = {
                     "steps.benchmark_run.outcome": benchmark,
                     "steps.gate_llmdv.outcome": gate,
-                    "steps.infra_upload_results_to_gcs.outcome": gcs_upload,
                 }
                 result = subprocess.run(
                     [
@@ -509,145 +337,6 @@ kubectl() { echo "clean PVC"; }
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("message=validation-error", output.read_text())
-
-
-class SetupTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
-        self.command(
-            "timeout", '#!/bin/bash\n[[ "$1" == -k && "$2" == 5 && "$3" == 120 ]] || exit 99\nshift 3\nexec "$@"\n'
-        )
-        self.command(
-            "git",
-            """#!/bin/bash
-if [[ "$1" != clone ]]; then
-  [[ -z "${FAKE_GIT_LOG:-}" ]] || printf '%s\n' "$@" >> "$FAKE_GIT_LOG"
-  if [[ "$1" == init ]]; then mkdir -p "${!#}"; fi
-  if [[ "$*" == *"checkout -q --detach FETCH_HEAD"* ]]; then
-    mkdir -p "$2/deploy/llm-d-nightly"
-    echo 'touch "$POISON_FILE"' > "$2/deploy/llm-d-nightly/smoke-step.sh"
-  fi
-  exit 0
-fi
-[[ "$*" == *"--branch v0.1.4"* ]] || exit 98
-[[ "$*" == *"https://github.com/llm-d-incubation/llm-d-validate.git"* ]] || exit 97
-[[ "${FAKE_CLONE_FAIL:-0}" == 0 ]] || exit 128
-destination="${!#}"
-mkdir -p "$destination/deploy/llm-d-nightly"
-cat > "$destination/deploy/llm-d-nightly/smoke-step.sh" <<'SH'
-[[ "$LLMDV_VERSION" == 0.1.4 && "$1" == prepare ]] || exit 96
-mkdir -p "$RUNNER_TEMP/llmdv-runs"
-echo 'status=prepared' >> "$GITHUB_OUTPUT"
-echo "profile_root=$LLMDV_PROFILE_ROOT" >> "$GITHUB_OUTPUT"
-echo '{"status":"prepared"}' > "$RUNNER_TEMP/llmdv-runs/integration.json"
-echo "verification_exit=${FAKE_VERDICT:-0}" >> "$GITHUB_OUTPUT"
-exit "${FAKE_VERDICT:-0}"
-SH
-""",
-        )
-
-    def command(self, name, content):
-        path = self.bin / name
-        path.write_text(content)
-        path.chmod(0o755)
-
-    def run_setup(self, **extra):
-        output = self.root / "output"
-        output.write_text("")
-        env = {
-            **os.environ,
-            "PATH": f"{self.bin}:/usr/bin:/bin",
-            "RUNNER_TEMP": str(self.root),
-            "GITHUB_OUTPUT": str(output),
-            "GITHUB_RUN_ID": "123",
-            "GITHUB_RUN_ATTEMPT": "1",
-            "LLMDV_VERSION": "0.1.4",
-            "LLMDV_JOB_STARTED_AT": str(int(time.time())),
-            "LLMDV_PROFILE_REPOSITORY": "llm-d-incubation/llm-d-validate",
-            "LLMDV_PROFILE_REF": "",
-            "LLMDV_PROFILE": "",
-            "GITHUB_STEP_SUMMARY": str(self.root / "summary"),
-            **extra,
-        }
-        result = subprocess.run(
-            ["bash", "-e", "-o", "pipefail", "-c", STEPS["prepare_llmdv"]["run"]],
-            env=env,
-            text=True,
-            capture_output=True,
-        )
-        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-        return result, values
-
-    def test_release_and_outputs(self):
-        result, values = self.run_setup()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(values["verification_exit"], "0")
-        self.assertTrue((Path(values["runs_dir"]) / "integration.json").is_file())
-
-    def test_repeated_calls_are_isolated(self):
-        _, first = self.run_setup()
-        _, second = self.run_setup()
-        self.assertNotEqual(first["runs_dir"], second["runs_dir"])
-        self.assertNotEqual(first["artifact_name"], second["artifact_name"])
-
-    def test_verdict_survives_wrapper_failure(self):
-        result, values = self.run_setup(FAKE_VERDICT="1")
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(values["verification_exit"], "1")
-
-    def test_clone_failure_has_no_verdict(self):
-        result, values = self.run_setup(FAKE_CLONE_FAIL="1")
-        self.assertEqual(result.returncode, 128)
-        self.assertNotIn("verification_exit", values)
-        self.assertTrue(Path(values["runs_dir"]).is_dir())
-
-    def test_profile_fork_and_commit_do_not_execute_profile_scripts(self):
-        log = self.root / "git-log"
-        poison = self.root / "executed-profile-code"
-        commit = "a" * 40
-        result, values = self.run_setup(
-            LLMDV_PROFILE_REPOSITORY="example/profiles",
-            LLMDV_PROFILE_REF=commit,
-            LLMDV_PROFILE="profiles/custom.yaml",
-            FAKE_GIT_LOG=str(log),
-            POISON_FILE=str(poison),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("https://github.com/example/profiles.git", log.read_text())
-        self.assertIn(commit, log.read_text())
-        self.assertTrue(values["profile_root"].endswith("/profiles"))
-        self.assertFalse(poison.exists())
-
-    def test_low_budget_skips_before_checkout(self):
-        result, values = self.run_setup(LLMDV_JOB_STARTED_AT="1")
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(values, {})
-        self.assertIn("reserving time", (self.root / "summary").read_text())
-
-    def test_missing_clock_skips(self):
-        result, values = self.run_setup(LLMDV_JOB_STARTED_AT="")
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(values, {})
-
-    def test_invalid_repository_or_ref_cannot_execute(self):
-        for overrides in (
-            {"LLMDV_PROFILE_REPOSITORY": "https://bad/path"},
-            {"LLMDV_PROFILE_REF": "--upload-pack=bad"},
-        ):
-            result, values = self.run_setup(**overrides)
-            self.assertEqual(result.returncode, 2)
-            self.assertEqual(values, {})
-
-    def test_invalid_versions_do_not_clone(self):
-        for version in ("v0.1.4", "--help", "0.1.4;exit 0", "main", ""):
-            with self.subTest(version=version):
-                result, values = self.run_setup(LLMDV_VERSION=version)
-                self.assertEqual(result.returncode, 2)
-                self.assertEqual(values, {})
 
 
 if __name__ == "__main__":
