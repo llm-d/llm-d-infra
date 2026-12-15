@@ -41,14 +41,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(inputs["llmdv_version"]["default"], "")
         self.assertEqual(inputs["llmdv_blocking"]["default"], "false")
 
-    def test_pilot_does_not_publish(self):
-        self.assertEqual(set(WORKFLOW[True]), {"workflow_call"})
-        self.assertNotIn("upload_llmdv", STEPS)
-        self.assertNotIn("infra_upload_results_to_gcs", STEPS)
-        for job in WORKFLOW["jobs"].values():
-            for step in job.get("steps", []):
-                self.assertNotIn("actions/upload-artifact", step.get("uses", ""))
-                self.assertNotIn("gcloud storage cp", step.get("run", ""))
+    def test_validation_results_are_uploaded(self):
+        upload_llmdv = STEPS["upload_llmdv"]
+        self.assertEqual(upload_llmdv["uses"], "actions/upload-artifact@v7")
+        self.assertEqual(upload_llmdv["if"], "always() && steps.prepare_llmdv.outputs.runs_dir != ''")
+        upload_gcs = STEPS["infra_upload_results_to_gcs"]
+        self.assertEqual(upload_gcs["if"], "env.LLMDBENCH_CICD_TARGET != 'kind'")
+        self.assertIn("gcloud storage cp -r", upload_gcs["run"])
+        report = next(
+            s
+            for s in WORKFLOW["jobs"]["benchmark"]["steps"]
+            if s["name"] == "Report validation integration or upload problems"
+        )
+        self.assertIn("steps.upload_llmdv.outcome == 'failure'", report["if"])
 
     def test_xpu_workflow_name_selects_xpu_runner(self):
         steps = WORKFLOW["jobs"]["ensure-nightly-build-image"]["steps"]
@@ -147,13 +152,30 @@ llmd() {
                     self.assertIn("run", invocations[1].split())
                     self.assertNotIn("--endpoint-url", invocations[1])
                 else:
-                    self.assertEqual(len(invocations), 5)
+                    self.assertEqual(len(invocations), 4)
                     self.assertEqual(invocations[1], "-o json status pilot --namespace smoke")
                     self.assertIn(" run ", invocations[2])
                     self.assertIn("--endpoint-url http://router:80", invocations[2])
                     self.assertEqual(invocations[3], "teardown --delete-harness pilot --namespace smoke --yes")
 
-    def test_lens_cleanup_falls_back_only_for_missing_inventory(self):
+    def test_legacy_kustomize_keeps_no_prism_without_probing_cli(self):
+        setup = STEPS["prereqs_setup_extrac_cli_parms_llmdbenchmark"]["run"]
+        with tempfile.TemporaryDirectory() as directory:
+            github_env = Path(directory) / "env"
+            subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", "llmdbenchmark() { return 9; }\n" + setup],
+                env={
+                    **os.environ,
+                    "GITHUB_ENV": str(github_env),
+                    "LLMDBENCH_CICD_METHOD": "kustomize",
+                    "LLMDBENCH_CICD_DEPLOYMENT_TOOL": "llmdbenchmark",
+                },
+                check=True, capture_output=True, text=True,
+            )
+            extra_run = dict(line.split("=", 1) for line in github_env.read_text().splitlines())
+            self.assertIn("--no-prism", extra_run["LLMDBENCH_EXTRA_RUN_OPERATION_CMD"].split())
+
+    def test_cleanup_routes_by_deployment_tool(self):
         self.assertEqual(STEPS["prereq_install_lens"]["if"], "inputs.deployment_tool == 'lens'")
         mocks = r'''
 llmd() {
@@ -161,10 +183,14 @@ llmd() {
   return "$MOCK_TEARDOWN_STATUS"
 }
 llmdbenchmark() {
+    if [[ "$1" == "--version" ]]; then
+        echo "llmdbenchmark: 1.0.0"
+        return 0
+    fi
     printf 'llmdbenchmark %s\n' "$*"
     return "$MOCK_LEGACY_STATUS"
 }
-kubectl() { :; }
+kubectl() { echo "clean PVC"; }
 '''
         for step_id in ("guide_teardown", "guide_teardown_again"):
             cases = [
@@ -175,7 +201,7 @@ kubectl() { :; }
                 ("lens", "true", "true", "success", 6, 99, 0, False),
                 ("llmdbenchmark", "false", "true", "skipped", 0, 0, 0, True),
                 ("llmdbenchmark", "false", "true", "skipped", 0, 9, 9, True),
-                ("llmdbenchmark", "true", "true", "skipped", 0, 99, 0, False),
+                ("llmdbenchmark", "true", "true", "skipped", 0, 0, 0, True),
             ]
             if step_id == "guide_teardown_again":
                 cases.extend([
@@ -196,9 +222,10 @@ kubectl() { :; }
                             "LLMDBENCH_CICD_DEPLOYMENT_TOOL": tool,
                             "LLMDBENCH_IS_DRY_RUN": dry_run,
                             "LENS_INSTALL_OUTCOME": install,
-                            "LEGACY_INSTALL_OUTCOME": "success",
+                            "LEGACY_INSTALL_OUTCOME": "failure",
                             "LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD": "--models Qwen/Qwen3-0.6B --deep",
                             "LLMDBENCH_CICD_BENCHMARK_PATH": str(ROOT),
+                            "LLMDBENCH_CICD_CMD_LOG": os.devnull,
                             "LLMDBENCH_CICD_SCENARIO_DIR": "guides",
                             "LLMDBENCH_CICD_SCENARIO": "nested/scenario",
                             "LLMDBENCH_CICD_DETECTED_MODEL": "Qwen/Qwen3-0.6B",
@@ -224,7 +251,13 @@ kubectl() { :; }
                             "--models Qwen/Qwen3-0.6B --deep --namespace smoke --release pilot "
                             "--gateway-class epponly --methods kustomize"
                         )
-                    self.assertEqual(result.stdout.splitlines(), expected_calls)
+                    if called and (expected_status == 0 or (tool == "lens" and step_id == "guide_teardown_again")):
+                        expected_calls.append("clean PVC")
+                    self.assertEqual(
+                        [line for line in result.stdout.splitlines()
+                         if not line.startswith("### ") or line.startswith("### No Lens inventory")],
+                        expected_calls,
+                    )
 
     def test_start_guards(self):
         values = {
@@ -287,7 +320,7 @@ kubectl() { :; }
         step = next(
             s
             for s in WORKFLOW["jobs"]["benchmark"]["steps"]
-            if s["name"] == "Report validation integration problems"
+            if s["name"] == "Report validation integration or upload problems"
         )
         for code, setup, expected in [
             ("", "success", True),
@@ -337,24 +370,26 @@ kubectl() { :; }
                     "finalize_llmdv",
                 )
             )
-            + 20
+            + 25
         )
         self.assertIn(f"(240 - {minutes}) * 60", STEPS["prepare_llmdv"]["run"])
 
     def test_failure_categories(self):
-        for benchmark, gate, expected in [
-            ("success", "failure", "validation"),
-            ("failure", "failure", "benchmark"),
-            ("failure", "skipped", "benchmark"),
+        for benchmark, gate, gcs_upload, expected in [
+            ("success", "failure", "success", "validation"),
+            ("failure", "failure", "skipped", "benchmark"),
+            ("failure", "skipped", "skipped", "benchmark"),
+            ("success", "success", "failure", "infra"),
         ]:
             with (
-                self.subTest(benchmark=benchmark, gate=gate),
+                self.subTest(benchmark=benchmark, gate=gate, gcs_upload=gcs_upload),
                 tempfile.TemporaryDirectory() as tmp,
             ):
                 output = Path(tmp) / "output"
                 values = {
                     "steps.benchmark_run.outcome": benchmark,
                     "steps.gate_llmdv.outcome": gate,
+                    "steps.infra_upload_results_to_gcs.outcome": gcs_upload,
                 }
                 result = subprocess.run(
                     [
