@@ -7,17 +7,17 @@ on:
         description: 'Directory housing the scenarios'
         required: false
         type: 'string'
-        default: 'guides'
+        default: 'cicd'
       standup_method:
         description: 'Standup method to be used ("standalone","fma","modelservice","kustomize")'
         required: false
         type: 'string'
-        default: 'kustomize'
+        default: 'standalone'
       standup_scenario:
-        description: 'Guide or Lens stack name under scenario_dir (e.g. "optimized-baseline")'
+        description: 'Cluster provider targeted ("ocp","gke","cks")'
         required: false
         type: 'string'
-        default: 'optimized-baseline'
+        default: 'kind'
       decode_pods:
         description: 'Number of decode (vllm "standalone") pods (default "auto", means what was configured on the scenario)'
         required: false
@@ -417,10 +417,10 @@ jobs:
     env:
       LLMDBENCH_CICD_NS: ${{ inputs.cluster_namespace || 'llmdbenchcicd' }}
       LLMDBENCH_CICD_R: ${{ inputs.helm_release || 'standalone' }}
-      LLMDBENCH_CICD_SCENARIO_DIR: ${{ inputs.scenario_dir || 'guides' }}
-      LLMDBENCH_CICD_SCENARIO: ${{ inputs.standup_scenario || 'optimized-baseline' }}
+      LLMDBENCH_CICD_SCENARIO_DIR: ${{ inputs.scenario_dir || 'cicd' }}
+      LLMDBENCH_CICD_SCENARIO: ${{ inputs.standup_scenario || 'kind' }}
       LLMDBENCH_CICD_TARGET: ${{ needs.ensure-nightly-build-image.outputs.cluster_provider || 'kind' }}
-      LLMDBENCH_CICD_METHOD: ${{ inputs.standup_method || 'kustomize' }}
+      LLMDBENCH_CICD_METHOD: ${{ inputs.standup_method || 'standalone' }}
       LLMDBENCH_CICD_ACCELERATOR: ${{ inputs.accelerator_type || 'gpu' }}
       LLMDBENCH_CICD_BACKEND: ${{ inputs.backend_type || 'vllm' }}
       LLMDBENCH_CICD_INFRA_PROVIDER: ${{ inputs.infra_provider || '' }}
