@@ -7,17 +7,17 @@ on:
         description: 'Directory housing the scenarios'
         required: false
         type: 'string'
-        default: 'cicd'
+        default: 'guides'
       standup_method:
         description: 'Standup method to be used ("standalone","fma","modelservice","kustomize")'
         required: false
         type: 'string'
-        default: 'standalone'
+        default: 'kustomize'
       standup_scenario:
-        description: 'Cluster provider targeted ("ocp","gke","cks")'
+        description: 'Guide or Lens stack name under scenario_dir (e.g. "optimized-baseline")'
         required: false
         type: 'string'
-        default: 'kind'
+        default: 'optimized-baseline'
       decode_pods:
         description: 'Number of decode (vllm "standalone") pods (default "auto", means what was configured on the scenario)'
         required: false
@@ -248,6 +248,11 @@ on:
         required: false
         default: 'false'
         type: 'string'
+      allow_privileged:
+        description: 'Acknowledge privileged containers, host namespaces, or hostPath volumes for Lens (--allow-privileged)'
+        required: false
+        default: 'false'
+        type: 'string'
       matrix_type:
         description: 'Will this workflow be part of a "nightly" (default) run or "release-X.Y.Z[rc]" run?'
         required: false
@@ -412,10 +417,10 @@ jobs:
     env:
       LLMDBENCH_CICD_NS: ${{ inputs.cluster_namespace || 'llmdbenchcicd' }}
       LLMDBENCH_CICD_R: ${{ inputs.helm_release || 'standalone' }}
-      LLMDBENCH_CICD_SCENARIO_DIR: ${{ inputs.scenario_dir || 'cicd' }}
-      LLMDBENCH_CICD_SCENARIO: ${{ inputs.standup_scenario || 'kind' }}
+      LLMDBENCH_CICD_SCENARIO_DIR: ${{ inputs.scenario_dir || 'guides' }}
+      LLMDBENCH_CICD_SCENARIO: ${{ inputs.standup_scenario || 'optimized-baseline' }}
       LLMDBENCH_CICD_TARGET: ${{ needs.ensure-nightly-build-image.outputs.cluster_provider || 'kind' }}
-      LLMDBENCH_CICD_METHOD: ${{ inputs.standup_method || 'standalone' }}
+      LLMDBENCH_CICD_METHOD: ${{ inputs.standup_method || 'kustomize' }}
       LLMDBENCH_CICD_ACCELERATOR: ${{ inputs.accelerator_type || 'gpu' }}
       LLMDBENCH_CICD_BACKEND: ${{ inputs.backend_type || 'vllm' }}
       LLMDBENCH_CICD_INFRA_PROVIDER: ${{ inputs.infra_provider || '' }}
@@ -455,6 +460,7 @@ jobs:
       LLMDBENCH_CICD_PERSISTENT_MODEL: ${{ inputs.persistent_model || 'false' }}
       LLMDBENCH_CICD_DEEP_CLEANING: ${{ inputs.deep_cleaning || 'false' }}
       LLMDBENCH_CICD_ADMIN_PRIVILEGES: ${{ inputs.admin_privileges || 'false' }}
+      LLMDBENCH_CICD_ALLOW_PRIVILEGED: ${{ inputs.allow_privileged || 'false' }}
       LLMDBENCH_CICD_MATRIX_TYPE: ${{ inputs.matrix_type || 'nightly' }}
       LLMDBENCH_CICD_HARNESS_RESOURCES: ${{ inputs.harness_resources || '32/64Gi' }}
       GCS_BASE_PATH: ${{ inputs.bucket_path || 'llm-d-benchmarks/regressions' }}
@@ -1190,7 +1196,12 @@ jobs:
           if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
             exit 0
           fi
-          llmd teardown --delete-harness "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes
+          instances_json=$(llmd -o json list --namespace "$LLMDBENCH_CICD_NS")
+          if jq -e --arg name "$LLMDBENCH_CICD_R" '.instances | any(.instance == $name)' <<< "$instances_json" >/dev/null; then
+            llmd teardown --delete-harness "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes
+          else
+            echo "### No Lens inventory for $LLMDBENCH_CICD_R in $LLMDBENCH_CICD_NS; skipping teardown"
+          fi
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
         shell: bash
 
@@ -1234,6 +1245,9 @@ jobs:
           fi
           if [[ -n "$LLMDBENCH_CICD_OFFLOADING_TARGET" ]]; then
             lens_args="$lens_args --var VARIANT=$LLMDBENCH_CICD_OFFLOADING_TARGET"
+          fi
+          if [[ "${LLMDBENCH_CICD_ALLOW_PRIVILEGED:-false}" == "true" ]]; then
+            lens_args="$lens_args --allow-privileged"
           fi
           if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
             LLMDBENCH_CMD="llmd plan --offline $lens_args"
@@ -1488,7 +1502,19 @@ jobs:
             exit 0
           fi
           teardown_status=0
-          llmd teardown --delete-harness "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes || teardown_status=$?
+          if command -v llmd >/dev/null 2>&1; then
+            if instances_json=$(llmd -o json list --namespace "$LLMDBENCH_CICD_NS"); then
+              if jq -e --arg name "$LLMDBENCH_CICD_R" '.instances | any(.instance == $name)' <<< "$instances_json" >/dev/null; then
+                llmd teardown --delete-harness "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes || teardown_status=$?
+              else
+                echo "### No Lens inventory for $LLMDBENCH_CICD_R in $LLMDBENCH_CICD_NS; skipping teardown"
+              fi
+            else
+              teardown_status=$?
+            fi
+          else
+            echo "### llmd is not installed; skipping teardown"
+          fi
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
           if [[ $teardown_status -ne 0 ]]; then
             exit "$teardown_status"
