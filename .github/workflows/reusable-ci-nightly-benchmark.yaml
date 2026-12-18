@@ -1239,12 +1239,43 @@ jobs:
         id: guide_standup
         run: |
           cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-          lens_args="$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO --source $LLMDBENCH_CICD_REPO_PATH --namespace $LLMDBENCH_CICD_NS --name $LLMDBENCH_CICD_R --skip-admin-parts --var ACCELERATOR_TYPE=$LLMDBENCH_CICD_ACCELERATOR --var MODEL_SERVER=$LLMDBENCH_CICD_BACKEND --var INFRA_PROVIDER=${LLMDBENCH_CICD_INFRA_PROVIDER:-base} --var MODEL=$LLMDBENCH_CICD_DETECTED_MODEL --var MONITORING=$LLMDBENCH_MONITORING_ENABLED"
-          if [[ -n "$LLMDBENCH_CICD_CONNECTOR" ]]; then
-            lens_args="$lens_args --var CONNECTOR=$LLMDBENCH_CICD_CONNECTOR"
+          guide_rel="$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO"
+          guide_yaml="$LLMDBENCH_CICD_REPO_PATH/$guide_rel/guide.yaml"
+          guide_sub=""
+          if [[ ! -f "$guide_yaml" && -f "${guide_yaml%/*/guide.yaml}/guide.yaml" ]]; then
+            guide_sub="${guide_rel##*/}"
+            guide_yaml="${guide_yaml%/*/guide.yaml}/guide.yaml"
           fi
-          if [[ -n "$LLMDBENCH_CICD_OFFLOADING_TARGET" ]]; then
-            lens_args="$lens_args --var VARIANT=$LLMDBENCH_CICD_OFFLOADING_TARGET"
+          lens_args="$guide_rel --source $LLMDBENCH_CICD_REPO_PATH --namespace $LLMDBENCH_CICD_NS --name $LLMDBENCH_CICD_R --skip-admin-parts"
+          if [[ -f "$guide_yaml" ]]; then
+            lens_args="$lens_args$(GUIDE_VARS_JSON="$(yq -o=json '.env.static // {}' "$guide_yaml")" python3 - "$guide_sub" <<'PY'
+          import json, os, shlex, sys
+          static = json.loads(os.environ["GUIDE_VARS_JSON"])
+          vals = {
+              "ACCELERATOR_TYPE": os.environ.get("LLMDBENCH_CICD_ACCELERATOR", ""),
+              "MODEL_SERVER": os.environ.get("LLMDBENCH_CICD_BACKEND", ""),
+              "INFRA_PROVIDER": os.environ.get("LLMDBENCH_CICD_INFRA_PROVIDER", "") or "base",
+              "MODEL": os.environ.get("LLMDBENCH_CICD_DETECTED_MODEL", ""),
+              "MONITORING": os.environ.get("LLMDBENCH_MONITORING_ENABLED", ""),
+              "CONNECTOR": os.environ.get("LLMDBENCH_CICD_CONNECTOR", ""),
+              "VARIANT": os.environ.get("LLMDBENCH_CICD_OFFLOADING_TARGET", ""),
+          }
+          def allowed(k):
+              spec = static.get(k)
+              return set(spec.get("values") or []) if isinstance(spec, dict) else set()
+          if "TOPOLOGY" in static:
+              topo_vals = allowed("TOPOLOGY")
+              if "/" in vals["INFRA_PROVIDER"] and vals["INFRA_PROVIDER"].split("/", 1)[0] in topo_vals:
+                  vals["TOPOLOGY"], vals["INFRA_PROVIDER"] = vals["INFRA_PROVIDER"].split("/", 1)
+              elif sys.argv[1] in topo_vals:
+                  vals["TOPOLOGY"] = sys.argv[1]
+          if "CONNECTOR" not in static and vals["CONNECTOR"] and "/" not in vals["INFRA_PROVIDER"]:
+              combined = f"{vals['CONNECTOR']}/{vals['INFRA_PROVIDER']}"
+              if not allowed("INFRA_PROVIDER") or combined in allowed("INFRA_PROVIDER"):
+                  vals["INFRA_PROVIDER"] = combined
+          print("".join(f" --var {shlex.quote(f'{k}={v}')}" for k, v in vals.items() if k in static and v), end="")
+          PY
+          )"
           fi
           if [[ "${LLMDBENCH_CICD_ALLOW_PRIVILEGED:-false}" == "true" ]]; then
             lens_args="$lens_args --allow-privileged"
