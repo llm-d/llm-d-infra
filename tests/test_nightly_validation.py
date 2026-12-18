@@ -224,6 +224,220 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("message=validation-error", output.read_text())
 
+    def test_lens_plan_and_live_lifecycle(self):
+        setup = STEPS["prereqs_setup_extrac_cli_parms_llmdbenchmark"]["run"]
+        standup = STEPS["guide_standup"]["run"]
+        benchmark_run = render(STEPS["benchmark_run"]["run"], {
+            "inputs.standup_method": "kustomize",
+        })
+        teardown = render(STEPS["guide_teardown_again"]["run"], {
+            "steps.guide_standup.outcome": "success",
+        })
+        mocks = r'''
+llmdbenchmark() {
+    if [[ "$1" == --version ]]; then
+        echo llmdbenchmark:0.8.0
+    elif [[ "$1" == --spec ]]; then
+        printf 'llmdbenchmark %s\n' "$*" >> "$CALLS"
+    fi
+}
+kubectl() { :; }
+llmd() {
+    printf '%s\n' "$*" >> "$CALLS"
+    if [[ "$1" == -o && "$3" == list ]]; then
+        if [[ -n "${LLMD_LIST_JSON:-}" ]]; then
+            echo "$LLMD_LIST_JSON"
+        else
+            echo '{"instances":[{"instance":"pilot"}]}'
+        fi
+    elif [[ "$1" == -o && "$3" == status ]]; then
+        echo '{"inferenceEndpoint":{"url":"http://router:80"}}'
+    fi
+}
+'''
+        for dry_run, verb in [
+            ("true", "plan --offline"),
+            ("false", "standup --wait --timeout 120"),
+        ]:
+            with self.subTest(dry_run=dry_run), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                github_env = path / "env"
+                calls = path / "calls"
+                command_log = path / "commands"
+                command_log.touch()
+                env = {
+                    **os.environ,
+                    "GITHUB_ENV": str(github_env),
+                    "RUNNER_TEMP": directory,
+                    "CALLS": str(calls),
+                    "LLMDBENCH_CICD_BENCHMARK_PATH": directory,
+                    "LLMDBENCH_CICD_CMD_LOG": str(command_log),
+                    "LLMDBENCH_CICD_TARGET": "xpu",
+                    "LLMDBENCH_IS_DRY_RUN": dry_run,
+                    "LLMDBENCH_CICD_METHOD": "kustomize",
+                    "LLMDBENCH_CICD_SCENARIO_DIR": "guides",
+                    "LLMDBENCH_CICD_SCENARIO": "optimized-baseline",
+                    "LLMDBENCH_CICD_REPO_PATH": directory,
+                    "LLMDBENCH_CICD_INFRA_PROVIDER": "",
+                    "LLMDBENCH_CICD_ACCELERATOR": "xpu",
+                    "LLMDBENCH_CICD_BACKEND": "vllm",
+                    "LLMDBENCH_CICD_DETECTED_MODEL": "Qwen/Qwen3-0.6B",
+                    "LLMDBENCH_CICD_KUSTOMIZE_STANDUP_TIMEOUT": "120",
+                    "LLMDBENCH_CICD_STANDUP_ATTEMPTS": "1",
+                    "LLMDBENCH_CICD_NS": "smoke",
+                    "LLMDBENCH_CICD_R": "pilot",
+                    "LLMDBENCH_CICD_CLEANUP": "true",
+                    "LLMDBENCH_CICD_DEEP_CLEANING": "true",
+                }
+                for script in (setup, standup, benchmark_run, teardown):
+                    subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", mocks + script],
+                        env=env, check=True, capture_output=True, text=True,
+                    )
+                    env.update(line.split("=", 1) for line in github_env.read_text().splitlines())
+                invocations = calls.read_text().splitlines()
+                self.assertTrue(invocations[0].startswith(f"{verb} guides/optimized-baseline "))
+                self.assertNotIn("--allow-privileged", invocations[0].split())
+                if dry_run == "true":
+                    self.assertEqual(len(invocations), 2)
+                    self.assertIn("--dry-run", invocations[1].split())
+                    self.assertIn("run", invocations[1].split())
+                    self.assertNotIn("--endpoint-url", invocations[1])
+                else:
+                    self.assertEqual(len(invocations), 5)
+                    self.assertEqual(invocations[1], "-o json status pilot --namespace smoke")
+                    self.assertIn(" run ", invocations[2])
+                    self.assertIn("--endpoint-url http://router:80", invocations[2])
+                    self.assertEqual(invocations[3], "-o json list --namespace smoke")
+                    self.assertEqual(invocations[4], "teardown --delete-harness pilot --namespace smoke --yes")
+
+    def test_lens_allow_privileged_forwarded(self):
+        standup = STEPS["guide_standup"]["run"]
+        mocks = r'''
+llmd() {
+    printf '%s\n' "$*" >> "$CALLS"
+    if [[ "$1" == -o && "$3" == status ]]; then
+        echo '{"inferenceEndpoint":{"url":"http://router:80"}}'
+    fi
+}
+'''
+        for dry_run, verb in [("true", "plan --offline"), ("false", "standup --wait --timeout 120")]:
+            with self.subTest(dry_run=dry_run), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                github_env = path / "env"
+                calls = path / "calls"
+                command_log = path / "commands"
+                command_log.touch()
+                env = {
+                    **os.environ,
+                    "GITHUB_ENV": str(github_env),
+                    "RUNNER_TEMP": directory,
+                    "CALLS": str(calls),
+                    "LLMDBENCH_CICD_BENCHMARK_PATH": directory,
+                    "LLMDBENCH_CICD_CMD_LOG": str(command_log),
+                    "LLMDBENCH_IS_DRY_RUN": dry_run,
+                    "LLMDBENCH_CICD_SCENARIO_DIR": "guides",
+                    "LLMDBENCH_CICD_SCENARIO": "wide-ep",
+                    "LLMDBENCH_CICD_REPO_PATH": directory,
+                    "LLMDBENCH_CICD_INFRA_PROVIDER": "gke",
+                    "LLMDBENCH_CICD_ACCELERATOR": "gpu",
+                    "LLMDBENCH_CICD_BACKEND": "vllm",
+                    "LLMDBENCH_CICD_DETECTED_MODEL": "Qwen/Qwen3-0.6B",
+                    "LLMDBENCH_CICD_KUSTOMIZE_STANDUP_TIMEOUT": "120",
+                    "LLMDBENCH_CICD_STANDUP_ATTEMPTS": "1",
+                    "LLMDBENCH_CICD_NS": "smoke",
+                    "LLMDBENCH_CICD_R": "pilot",
+                    "LLMDBENCH_MONITORING_ENABLED": "true",
+                    "LLMDBENCH_CICD_ALLOW_PRIVILEGED": "true",
+                }
+                subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", mocks + standup],
+                    env=env, check=True, capture_output=True, text=True,
+                )
+                invocations = calls.read_text().splitlines()
+                self.assertTrue(invocations[0].startswith(f"{verb} guides/wide-ep "))
+                self.assertIn("--allow-privileged", invocations[0].split())
+
+    def test_lens_teardown_skips_missing_inventory_and_preserves_errors(self):
+        pre_teardown = STEPS["guide_teardown"]["run"]
+        post_teardown = STEPS["guide_teardown_again"]["run"]
+        mocks = r'''
+kubectl() {
+    printf 'kubectl %s\n' "$*" >> "$CALLS"
+}
+llmd() {
+    printf 'llmd %s\n' "$*" >> "$CALLS"
+    if [[ "$1" == -o && "$3" == list ]]; then
+        if [[ "${LLMD_LIST_FAIL:-0}" -ne 0 ]]; then
+            return "${LLMD_LIST_FAIL}"
+        fi
+        if [[ -n "${LLMD_LIST_JSON:-}" ]]; then
+            echo "$LLMD_LIST_JSON"
+        else
+            echo '{"instances":[]}'
+        fi
+    elif [[ "$1" == teardown && "${LLMD_TEARDOWN_FAIL:-0}" -ne 0 ]]; then
+        return "${LLMD_TEARDOWN_FAIL}"
+    fi
+}
+'''
+        for step_name, script in [("guide_teardown", pre_teardown), ("guide_teardown_again", post_teardown)]:
+            with self.subTest(step=step_name, case="missing_inventory"), tempfile.TemporaryDirectory() as directory:
+                calls = Path(directory) / "calls"
+                env = {
+                    **os.environ,
+                    "CALLS": str(calls),
+                    "LLMDBENCH_IS_DRY_RUN": "false",
+                    "LLMDBENCH_CICD_CLEANUP": "true",
+                    "LLMDBENCH_CICD_NS": "smoke",
+                    "LLMDBENCH_CICD_R": "pilot",
+                    "LLMD_LIST_JSON": '{"instances":[{"instance":"other"}]}',
+                }
+                subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", mocks + script],
+                    env=env, check=True, capture_output=True, text=True,
+                )
+                invocations = calls.read_text().splitlines()
+                self.assertEqual(invocations[0], "llmd -o json list --namespace smoke")
+                self.assertFalse(any(line.startswith("llmd teardown") for line in invocations))
+                self.assertTrue(any(line.startswith("kubectl -n smoke exec -i access-to-harness-data-workload-pvc") for line in invocations))
+
+            with self.subTest(step=step_name, case="list_error"), tempfile.TemporaryDirectory() as directory:
+                calls = Path(directory) / "calls"
+                env = {
+                    **os.environ,
+                    "CALLS": str(calls),
+                    "LLMDBENCH_IS_DRY_RUN": "false",
+                    "LLMDBENCH_CICD_CLEANUP": "true",
+                    "LLMDBENCH_CICD_NS": "smoke",
+                    "LLMDBENCH_CICD_R": "pilot",
+                    "LLMD_LIST_FAIL": "5",
+                }
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", mocks + script],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 5)
+                if step_name == "guide_teardown_again":
+                    self.assertIn("kubectl -n smoke exec -i access-to-harness-data-workload-pvc", calls.read_text())
+
+        with self.subTest(case="missing_cli_post_teardown"), tempfile.TemporaryDirectory() as directory:
+            calls = Path(directory) / "calls"
+            kubectl_mock = 'kubectl() { printf "kubectl %s\\n" "$*" >> "$CALLS"; }\n'
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "CALLS": str(calls),
+                "LLMDBENCH_IS_DRY_RUN": "false",
+                "LLMDBENCH_CICD_CLEANUP": "true",
+                "LLMDBENCH_CICD_NS": "smoke",
+                "LLMDBENCH_CICD_R": "pilot",
+            }
+            subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", kubectl_mock + post_teardown],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            self.assertIn("kubectl -n smoke exec -i access-to-harness-data-workload-pvc", calls.read_text())
+
 
 class SetupTests(unittest.TestCase):
     def setUp(self):
