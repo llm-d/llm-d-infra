@@ -1,0 +1,46 @@
+schema_version: 1
+
+# Initial contract pilot. Repositories join the real release train only after
+# their tag path and workflow_dispatch dry run satisfy the release contract.
+#
+# The roster follows the eight-repository convergence set in the RHAI-21900
+# draft contract. Artifact kinds combine the contract example with the measured
+# migration matrix and remain explicit review items while this PR is a draft.
+repos:
+  - name: llm-d/llm-d-async
+    artifacts: [image, chart]
+
+  - name: llm-d/llm-d-kv-cache
+    artifacts: [image, wheels]
+
+  - name: llm-d/llm-d-latency-predictor
+    artifacts: [image]
+
+  - name: llm-d/llm-d-inference-payload-processor
+    artifacts: [image]
+
+  - name: llm-d/llm-d-batch-gateway
+    artifacts: [binary, image, chart]
+
+  - name: llm-d/llm-d-pd-utils
+    artifacts: [image]
+
+  - name: llm-d/llm-d-router
+    artifacts: [image, chart, sbom, provenance]
+    depends_on:
+      - llm-d/llm-d-async
+      - llm-d/llm-d-kv-cache
+      - llm-d/llm-d-latency-predictor
+      - llm-d/llm-d-inference-payload-processor
+
+  # The umbrella repository is the release funnel and therefore runs last.
+  - name: llm-d/llm-d
+    artifacts: [image]
+    depends_on:
+      - llm-d/llm-d-async
+      - llm-d/llm-d-kv-cache
+      - llm-d/llm-d-latency-predictor
+      - llm-d/llm-d-inference-payload-processor
+      - llm-d/llm-d-batch-gateway
+      - llm-d/llm-d-pd-utils
+      - llm-d/llm-d-router

@@ -19,6 +19,18 @@ This repo provides [reusable GitHub Actions workflows](https://docs.github.com/e
 | `reusable-unstale.yaml` | Remove stale/rotten labels on activity | `issues` + `issue_comment` |
 | `reusable-signed-commits.yaml` | Enforce signed/DCO commits | `pull_request_target` |
 | `reusable-non-main-gatekeeper.yaml` | Block PRs to non-main branches | `pull_request` |
+| `reusable-release-plan.yaml` | Resolve an immutable, side-effect-free release plan | `workflow_dispatch` or `workflow_call` |
+| `release-rehearsal.yaml` | Plan, dispatch, and verify the Batch Gateway pilot rehearsal | `workflow_dispatch` |
+
+### Release control plane prototype
+
+The [release control plane design](docs/release-control-plane.md) starts with an
+immutable plan and a Batch Gateway vertical slice. The planner validates the
+contract-shaped train manifest and resolves every participant to an exact
+commit SHA. The pilot then dispatches Batch Gateway's standard
+`ci-release.yaml` dry-run entry point, monitors the exact returned run ID, and
+verifies plan-bound artifact evidence. It cannot create tags or publish a
+release.
 
 ### Nightly router validation
 
