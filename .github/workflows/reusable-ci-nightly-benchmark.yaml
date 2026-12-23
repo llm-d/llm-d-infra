@@ -1530,8 +1530,6 @@ jobs:
       - name: Teardown
         id: guide_teardown_again
         if: always()
-        env:
-          LLMDBENCH_TEARDOWN_READY: ${{ steps.prereqs_setup_extrac_cli_parms_llmdbenchmark.outcome == 'success' }}
         run: |
           if [[ $LLMDBENCH_CICD_CLEANUP == 'false' || "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
             exit 0
@@ -1555,10 +1553,6 @@ jobs:
               fi
               ;;
             llmdbenchmark)
-              if [[ "$LLMDBENCH_TEARDOWN_READY" != "true" ]]; then
-                echo "### llmdbenchmark teardown arguments were not set up; skipping teardown"
-                exit 0
-              fi
               if ! command -v llmdbenchmark >/dev/null 2>&1; then
                 echo "### llmdbenchmark was not even installed, will not attempt to teardown"
                 exit 0

@@ -36,10 +36,7 @@ def render(source, values):
 
 
 def teardown_env(step_name, *, ready=False):
-    values = {
-        "steps.prereqs_setup_extrac_cli_parms_llmdbenchmark.outcome":
-            "success" if ready else "skipped",
-    }
+    values = {}
     return {
         key: str(expression(value, values)).lower() if value.startswith("${{") else value
         for key, value in STEPS[step_name].get("env", {}).items()
@@ -540,16 +537,15 @@ kubectl() { echo pvc-cleanup; }
             "benchmark --spec guides/optimized-baseline-gpu --non-admin teardown --deep "
             "--namespace smoke --release pilot --gateway-class istio --methods kustomize"
         )
-        for step_name, dry_run, cleanup, ready, cli_exit, expected_status, expected_calls in (
-            ("guide_teardown", "false", "true", True, 0, 0, [benchmark, "pvc-cleanup"]),
-            ("guide_teardown", "true", "true", True, 7, 0, []),
-            ("guide_teardown", "false", "false", True, 7, 7, [benchmark]),
-            ("guide_teardown_again", "true", "true", True, 7, 0, []),
-            ("guide_teardown_again", "false", "false", True, 7, 0, []),
-            ("guide_teardown_again", "false", "true", False, 7, 0, []),
-            ("guide_teardown_again", "false", "true", True, 7, 7, [benchmark, "pvc-cleanup"]),
+        for step_name, dry_run, cleanup, cli_exit, expected_status, expected_calls in (
+            ("guide_teardown", "false", "true", 0, 0, [benchmark, "pvc-cleanup"]),
+            ("guide_teardown", "true", "true", 7, 0, []),
+            ("guide_teardown", "false", "false", 7, 7, [benchmark]),
+            ("guide_teardown_again", "true", "true", 7, 0, []),
+            ("guide_teardown_again", "false", "false", 7, 0, []),
+            ("guide_teardown_again", "false", "true", 7, 7, [benchmark, "pvc-cleanup"]),
         ):
-            with self.subTest(step=step_name, dry_run=dry_run, cleanup=cleanup, ready=ready):
+            with self.subTest(step=step_name, dry_run=dry_run, cleanup=cleanup):
                 result = subprocess.run(
                     ["bash", "-e", "-o", "pipefail", "-c", mocks + STEPS[step_name]["run"]],
                     env={
@@ -567,7 +563,7 @@ kubectl() { echo pvc-cleanup; }
                         "LLMDBENCH_CICD_METHOD": "kustomize",
                         "LLMDBENCH_EXTRA_CMD": " --non-admin ",
                         "LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD": " --deep ",
-                        **teardown_env(step_name, ready=ready),
+                        **teardown_env(step_name),
                     },
                     capture_output=True, text=True,
                 )
