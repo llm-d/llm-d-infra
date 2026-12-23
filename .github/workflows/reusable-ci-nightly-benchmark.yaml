@@ -13,6 +13,11 @@ on:
         required: false
         type: 'string'
         default: 'standalone'
+      standup_engine:
+        description: 'Engine used for guide standup and teardown ("llmdbenchmark","lens")'
+        required: false
+        type: 'string'
+        default: 'llmdbenchmark'
       standup_scenario:
         description: 'Cluster provider targeted ("ocp","gke","cks")'
         required: false
@@ -248,6 +253,11 @@ on:
         required: false
         default: 'false'
         type: 'string'
+      allow_privileged:
+        description: 'Acknowledge privileged containers, host namespaces, or hostPath volumes for Lens (--allow-privileged)'
+        required: false
+        default: 'false'
+        type: 'string'
       matrix_type:
         description: 'Will this workflow be part of a "nightly" (default) run or "release-X.Y.Z[rc]" run?'
         required: false
@@ -416,6 +426,7 @@ jobs:
       LLMDBENCH_CICD_SCENARIO: ${{ inputs.standup_scenario || 'kind' }}
       LLMDBENCH_CICD_TARGET: ${{ needs.ensure-nightly-build-image.outputs.cluster_provider || 'kind' }}
       LLMDBENCH_CICD_METHOD: ${{ inputs.standup_method || 'standalone' }}
+      LLMDBENCH_CICD_STANDUP_ENGINE: ${{ inputs.standup_engine || 'llmdbenchmark' }}
       LLMDBENCH_CICD_ACCELERATOR: ${{ inputs.accelerator_type || 'gpu' }}
       LLMDBENCH_CICD_BACKEND: ${{ inputs.backend_type || 'vllm' }}
       LLMDBENCH_CICD_INFRA_PROVIDER: ${{ inputs.infra_provider || '' }}
@@ -455,6 +466,7 @@ jobs:
       LLMDBENCH_CICD_PERSISTENT_MODEL: ${{ inputs.persistent_model || 'false' }}
       LLMDBENCH_CICD_DEEP_CLEANING: ${{ inputs.deep_cleaning || 'false' }}
       LLMDBENCH_CICD_ADMIN_PRIVILEGES: ${{ inputs.admin_privileges || 'false' }}
+      LLMDBENCH_CICD_ALLOW_PRIVILEGED: ${{ inputs.allow_privileged || 'false' }}
       LLMDBENCH_CICD_MATRIX_TYPE: ${{ inputs.matrix_type || 'nightly' }}
       LLMDBENCH_CICD_HARNESS_RESOURCES: ${{ inputs.harness_resources || '32/64Gi' }}
       GCS_BASE_PATH: ${{ inputs.bucket_path || 'llm-d-benchmarks/regressions' }}
@@ -905,6 +917,20 @@ jobs:
           echo "### llm-d-benchmark code is present at \"$LLMDBENCH_CICD_BENCHMARK_PATH\" (SHA $(git rev-parse HEAD))"
         shell: bash
 
+      - name: Install Lens
+        id: prereq_install_lens
+        if: env.LLMDBENCH_CICD_STANDUP_ENGINE == 'lens'
+        run: |
+          lens_dir=$(mktemp -d "$RUNNER_TEMP/llmd-lens.XXXXXX")
+          python3 -m venv "$lens_dir/venv"
+          "$lens_dir/venv/bin/python" -m pip install "git+https://github.com/llm-d-incubation/llm-d-lens.git@main#subdirectory=apps/lens"
+          # Expose only llmd, leaving the runner's Python and pip on PATH.
+          mkdir "$lens_dir/bin"
+          ln -s "$lens_dir/venv/bin/llmd" "$lens_dir/bin/llmd"
+          echo "$lens_dir/bin" >> "$GITHUB_PATH"
+          echo "LLMD_STATE_DIR=$RUNNER_TEMP/llmd-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+        shell: bash
+
       - name: Apply overrides to llm-d-benchmark scenarios when using kustomize (yaml)
         id: prereqs_apply_overrides_to_llmdbenchmark_scenarios
         if: env.LLMDBENCH_CICD_METHOD == 'kustomize'
@@ -1148,7 +1174,6 @@ jobs:
           fi
           if [[ "$LLMDBENCH_MONITORING_ENABLED" == "false" ]]; then
             export LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD="--no-monitoring $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD "
-            export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD "
           fi
           if [[ "$LLMDBENCH_CICD_DEEP_CLEANING" == "true" ]]; then
             export LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD="$LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --deep"
@@ -1174,10 +1199,30 @@ jobs:
       - name: Cleanup target cloud
         id: guide_teardown
         run: |
-          cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-          LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --release $LLMDBENCH_CICD_R --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --methods $LLMDBENCH_CICD_METHOD"
-          echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
-          eval "$LLMDBENCH_CMD"
+          if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
+            exit 0
+          fi
+          standup_engine="${LLMDBENCH_CICD_STANDUP_ENGINE:-llmdbenchmark}"
+          case "$standup_engine" in
+            lens)
+              instances_json=$(llmd -o json list --namespace "$LLMDBENCH_CICD_NS")
+              if jq -e --arg name "$LLMDBENCH_CICD_R" '.instances | any(.instance == $name)' <<< "$instances_json" >/dev/null; then
+                llmd teardown --delete-harness "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes
+              else
+                echo "### No Lens inventory for $LLMDBENCH_CICD_R in $LLMDBENCH_CICD_NS; skipping teardown"
+              fi
+              ;;
+            llmdbenchmark)
+              cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
+              LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --release $LLMDBENCH_CICD_R --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --methods $LLMDBENCH_CICD_METHOD"
+              echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
+              eval "$LLMDBENCH_CMD"
+              ;;
+            *)
+              echo "::error::Unsupported standup_engine: $standup_engine"
+              exit 1
+              ;;
+          esac
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
         shell: bash
 
@@ -1215,12 +1260,48 @@ jobs:
         id: guide_standup
         run: |
           cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-          LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD standup $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods $LLMDBENCH_CICD_METHOD"
+          case "$LLMDBENCH_CICD_STANDUP_ENGINE" in
+            lens)
+              lens_args="$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO --source $LLMDBENCH_CICD_REPO_PATH --namespace $LLMDBENCH_CICD_NS --name $LLMDBENCH_CICD_R --skip-admin-parts"
+              [[ -n "${LLMDBENCH_CICD_ACCELERATOR:-}" ]] && lens_args="$lens_args --var ACCELERATOR_TYPE=$LLMDBENCH_CICD_ACCELERATOR"
+              [[ -n "${LLMDBENCH_CICD_BACKEND:-}" ]] && lens_args="$lens_args --var MODEL_SERVER=$LLMDBENCH_CICD_BACKEND"
+              lens_args="$lens_args --var INFRA_PROVIDER=${LLMDBENCH_CICD_INFRA_PROVIDER:-base}"
+              [[ -n "${LLMDBENCH_CICD_DETECTED_MODEL:-}" ]] && lens_args="$lens_args --var MODEL=$LLMDBENCH_CICD_DETECTED_MODEL"
+              [[ -n "${LLMDBENCH_MONITORING_ENABLED:-}" ]] && lens_args="$lens_args --var MONITORING=$LLMDBENCH_MONITORING_ENABLED"
+              [[ -n "${LLMDBENCH_CICD_CONNECTOR:-}" ]] && lens_args="$lens_args --var CONNECTOR=$LLMDBENCH_CICD_CONNECTOR"
+              [[ -n "${LLMDBENCH_CICD_OFFLOADING_TARGET:-}" ]] && lens_args="$lens_args --var VARIANT=$LLMDBENCH_CICD_OFFLOADING_TARGET"
+              [[ "${LLMDBENCH_CICD_ALLOW_PRIVILEGED:-false}" == "true" ]] && lens_args="$lens_args --allow-privileged"
+              if [[ "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
+                LLMDBENCH_CMD="llmd plan --offline $lens_args"
+                echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
+                eval "$LLMDBENCH_CMD"
+                exit 0
+              fi
+              LLMDBENCH_CMD="llmd standup --wait --timeout $LLMDBENCH_CICD_KUSTOMIZE_STANDUP_TIMEOUT $lens_args"
+              ;;
+            llmdbenchmark)
+              LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD standup $LLMDBENCH_EXTRA_STANDUP_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods $LLMDBENCH_CICD_METHOD"
+              ;;
+            *)
+              echo "::error::Unsupported standup_engine: $LLMDBENCH_CICD_STANDUP_ENGINE"
+              exit 1
+              ;;
+          esac
           max_attempts=$LLMDBENCH_CICD_STANDUP_ATTEMPTS
           for attempt in $(seq 1 "$max_attempts"); do
             echo "### Standup attempt ${attempt}/${max_attempts}"
             echo "### $(cat "$LLMDBENCH_CICD_CMD_LOG"); $LLMDBENCH_CMD ###"
             if eval "$LLMDBENCH_CMD"; then
+              if [[ "$LLMDBENCH_CICD_STANDUP_ENGINE" == "lens" ]]; then
+                lens_status="$RUNNER_TEMP/lens-status.json"
+                llmd -o json status "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" > "$lens_status"
+                if ! endpoint=$(jq -er '.inferenceEndpoint.url | strings | select(length > 0)' "$lens_status"); then
+                  echo "::error::Lens did not identify a unique inference endpoint"
+                  jq '{endpointFindings, endpointDetails}' "$lens_status" >&2
+                  exit 1
+                fi
+                echo "LLMDBENCH_EXTRA_RUN_OPERATION_CMD=$LLMDBENCH_EXTRA_RUN_OPERATION_CMD --endpoint-url $endpoint" >> "$GITHUB_ENV"
+              fi
               exit 0
             fi
             if [[ $attempt -lt $max_attempts ]]; then
@@ -1450,19 +1531,46 @@ jobs:
         id: guide_teardown_again
         if: always()
         run: |
-          if [[ $LLMDBENCH_CICD_CLEANUP == 'false' ]]; then
+          if [[ $LLMDBENCH_CICD_CLEANUP == 'false' || "$LLMDBENCH_IS_DRY_RUN" == "true" ]]; then
             exit 0
           fi
-          HAS_LLMDBENCHMARK_VERSION=$(llmdbenchmark 2>&1 --version | grep '^llmdbenchmark:' | cut -d ':' -f 2 || true)
-          if [[ -z $HAS_LLMDBENCHMARK_VERSION ]]; then
-            echo "### llmdbenchmark was not even installed, will not attempt to teardown"
-            exit 0
-          fi
-          cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
-          LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD  --namespace $LLMDBENCH_CICD_NS --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --release $LLMDBENCH_CICD_R --methods $LLMDBENCH_CICD_METHOD"
-          echo "### $LLMDBENCH_CMD ###"
-          $LLMDBENCH_CMD
+          standup_engine="${LLMDBENCH_CICD_STANDUP_ENGINE:-llmdbenchmark}"
+          teardown_status=0
+          case "$standup_engine" in
+            lens)
+              if command -v llmd >/dev/null 2>&1; then
+                if instances_json=$(llmd -o json list --namespace "$LLMDBENCH_CICD_NS"); then
+                  if jq -e --arg name "$LLMDBENCH_CICD_R" '.instances | any(.instance == $name)' <<< "$instances_json" >/dev/null; then
+                    llmd teardown --delete-harness "$LLMDBENCH_CICD_R" --namespace "$LLMDBENCH_CICD_NS" --yes || teardown_status=$?
+                  else
+                    echo "### No Lens inventory for $LLMDBENCH_CICD_R in $LLMDBENCH_CICD_NS; skipping teardown"
+                  fi
+                else
+                  teardown_status=$?
+                fi
+              else
+                echo "### llmd is not installed; skipping teardown"
+              fi
+              ;;
+            llmdbenchmark)
+              if ! command -v llmdbenchmark >/dev/null 2>&1; then
+                echo "### llmdbenchmark was not even installed, will not attempt to teardown"
+                exit 0
+              fi
+              cd "$LLMDBENCH_CICD_BENCHMARK_PATH"
+              LLMDBENCH_CMD="llmdbenchmark --spec $LLMDBENCH_CICD_SCENARIO_DIR/${LLMDBENCH_CICD_SCENARIO//\//-} $LLMDBENCH_EXTRA_CMD teardown $LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD --namespace $LLMDBENCH_CICD_NS --release $LLMDBENCH_CICD_R --gateway-class $LLMDBENCH_CICD_GATEWAY_CLASS --methods $LLMDBENCH_CICD_METHOD"
+              echo "### $LLMDBENCH_CMD ###"
+              eval "$LLMDBENCH_CMD" || teardown_status=$?
+              ;;
+            *)
+              echo "::error::Unsupported standup_engine: $standup_engine"
+              exit 1
+              ;;
+          esac
           kubectl -n "$LLMDBENCH_CICD_NS" exec -i access-to-harness-data-workload-pvc -- bash -c "rm -rf /requests/*" || true
+          if [[ $teardown_status -ne 0 ]]; then
+            exit "$teardown_status"
+          fi
         shell: bash
 
       - name: Upload llm-d-validate results
@@ -1548,8 +1656,7 @@ jobs:
           exit 1
         shell: bash
 
-      # Gate after existing cleanup and benchmark uploads so a validation failure
-      # cannot suppress those steps. Collection/upload failure cannot erase a verdict.
+      # Gate after cleanup so a validation failure cannot suppress it.
       - name: Gate on the recorded validation verdict
         id: gate_llmdv
         if: always() && inputs.llmdv_blocking == 'true' && (steps.validate_llmdv.outputs.verification_exit == '1' || steps.finalize_llmdv.outputs.verification_exit == '1')
@@ -1579,6 +1686,7 @@ jobs:
                [ "${{ steps.prereq_set_gcs_full_path.outcome }}" = "failure" ] || \
                [ "${{ steps.prereq_prepare_repositories.outcome }}" = "failure" ] || \
                [ "${{ steps.prereq_install_llmdbenchmark.outcome }}" = "failure" ] || \
+               [ "${{ steps.prereq_install_lens.outcome }}" = "failure" ] || \
                [ "${{ steps.prereqs_apply_overrides_to_llmdbenchmark_scenarios.outcome }}" = "failure" ] || \
                [ "${{ steps.prereqs_set_harness_executable.outcome }}" = "failure" ] || \
                [ "${{ steps.prereqs_apply_overrides_to_kustomize_manifests.outcome }}" = "failure" ] || \

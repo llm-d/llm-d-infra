@@ -35,11 +35,24 @@ def render(source, values):
     return re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda m: values.get(m[1], ""), source)
 
 
+def teardown_env(step_name, *, ready=False):
+    values = {}
+    return {
+        key: str(expression(value, values)).lower() if value.startswith("${{") else value
+        for key, value in STEPS[step_name].get("env", {}).items()
+    }
+
+
 class WorkflowTests(unittest.TestCase):
     def test_disabled_defaults(self):
         inputs = WORKFLOW[True]["workflow_call"]["inputs"]
         self.assertEqual(inputs["llmdv_version"]["default"], "")
         self.assertEqual(inputs["llmdv_blocking"]["default"], "false")
+        self.assertEqual(inputs["standup_engine"]["default"], "llmdbenchmark")
+        self.assertEqual(
+            STEPS["prereq_install_lens"]["if"],
+            "env.LLMDBENCH_CICD_STANDUP_ENGINE == 'lens'",
+        )
 
     def test_start_guards(self):
         values = {
@@ -223,6 +236,367 @@ class WorkflowTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("message=validation-error", output.read_text())
+
+    def test_lens_plan_and_live_lifecycle(self):
+        setup = STEPS["prereqs_setup_extrac_cli_parms_llmdbenchmark"]["run"]
+        standup = STEPS["guide_standup"]["run"]
+        benchmark_run = render(STEPS["benchmark_run"]["run"], {
+            "inputs.standup_method": "kustomize",
+        })
+        teardown = render(STEPS["guide_teardown_again"]["run"], {
+            "steps.guide_standup.outcome": "success",
+        })
+        mocks = r'''
+llmdbenchmark() {
+    if [[ "$1" == --version ]]; then
+        echo llmdbenchmark:0.8.0
+    elif [[ "$1" == --spec ]]; then
+        printf 'llmdbenchmark %s\n' "$*" >> "$CALLS"
+    fi
+}
+kubectl() { :; }
+llmd() {
+    printf '%s\n' "$*" >> "$CALLS"
+    if [[ "$1" == -o && "$3" == list ]]; then
+        if [[ -n "${LLMD_LIST_JSON:-}" ]]; then
+            echo "$LLMD_LIST_JSON"
+        else
+            echo '{"instances":[{"instance":"pilot"}]}'
+        fi
+    elif [[ "$1" == -o && "$3" == status ]]; then
+        echo '{"inferenceEndpoint":{"url":"http://router:80"}}'
+    fi
+}
+'''
+        for dry_run, verb in [
+            ("true", "plan --offline"),
+            ("false", "standup --wait --timeout 120"),
+        ]:
+            with self.subTest(dry_run=dry_run), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                github_env = path / "env"
+                calls = path / "calls"
+                command_log = path / "commands"
+                command_log.touch()
+                env = {
+                    **os.environ,
+                    "GITHUB_ENV": str(github_env),
+                    "RUNNER_TEMP": directory,
+                    "CALLS": str(calls),
+                    "LLMDBENCH_CICD_BENCHMARK_PATH": directory,
+                    "LLMDBENCH_CICD_CMD_LOG": str(command_log),
+                    "LLMDBENCH_CICD_TARGET": "xpu",
+                    "LLMDBENCH_IS_DRY_RUN": dry_run,
+                    "LLMDBENCH_CICD_METHOD": "kustomize",
+                    "LLMDBENCH_CICD_STANDUP_ENGINE": "lens",
+                    "LLMDBENCH_CICD_SCENARIO_DIR": "guides",
+                    "LLMDBENCH_CICD_SCENARIO": "optimized-baseline",
+                    "LLMDBENCH_CICD_REPO_PATH": directory,
+                    "LLMDBENCH_CICD_INFRA_PROVIDER": "",
+                    "LLMDBENCH_CICD_ACCELERATOR": "xpu",
+                    "LLMDBENCH_CICD_BACKEND": "vllm",
+                    "LLMDBENCH_CICD_DETECTED_MODEL": "Qwen/Qwen3-0.6B",
+                    "LLMDBENCH_CICD_KUSTOMIZE_STANDUP_TIMEOUT": "120",
+                    "LLMDBENCH_CICD_STANDUP_ATTEMPTS": "1",
+                    "LLMDBENCH_CICD_NS": "smoke",
+                    "LLMDBENCH_CICD_R": "pilot",
+                    "LLMDBENCH_CICD_CLEANUP": "true",
+                    "LLMDBENCH_CICD_DEEP_CLEANING": "true",
+                }
+                for script, step_env in (
+                    (setup, {}),
+                    (standup, {}),
+                    (benchmark_run, {}),
+                    (teardown, teardown_env("guide_teardown_again")),
+                ):
+                    subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", mocks + script],
+                        env={**env, **step_env}, check=True, capture_output=True, text=True,
+                    )
+                    env.update(line.split("=", 1) for line in github_env.read_text().splitlines())
+                invocations = calls.read_text().splitlines()
+                self.assertTrue(invocations[0].startswith(f"{verb} guides/optimized-baseline "))
+                self.assertNotIn("--allow-privileged", invocations[0].split())
+                if dry_run == "true":
+                    self.assertEqual(len(invocations), 2)
+                    self.assertIn("--dry-run", invocations[1].split())
+                    self.assertIn("run", invocations[1].split())
+                    self.assertNotIn("--endpoint-url", invocations[1])
+                else:
+                    self.assertEqual(len(invocations), 5)
+                    self.assertEqual(invocations[1], "-o json status pilot --namespace smoke")
+                    self.assertIn(" run ", invocations[2])
+                    self.assertIn("--endpoint-url http://router:80", invocations[2])
+                    self.assertEqual(invocations[3], "-o json list --namespace smoke")
+                    self.assertEqual(invocations[4], "teardown --delete-harness pilot --namespace smoke --yes")
+
+    def test_lens_allow_privileged_forwarded(self):
+        standup = STEPS["guide_standup"]["run"]
+        mocks = r'''
+llmd() {
+    printf '%s\n' "$*" >> "$CALLS"
+    if [[ "$1" == -o && "$3" == status ]]; then
+        echo '{"inferenceEndpoint":{"url":"http://router:80"}}'
+    fi
+}
+'''
+        for dry_run, verb in [("true", "plan --offline"), ("false", "standup --wait --timeout 120")]:
+            with self.subTest(dry_run=dry_run), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                github_env = path / "env"
+                calls = path / "calls"
+                command_log = path / "commands"
+                command_log.touch()
+                env = {
+                    **os.environ,
+                    "GITHUB_ENV": str(github_env),
+                    "RUNNER_TEMP": directory,
+                    "CALLS": str(calls),
+                    "LLMDBENCH_CICD_BENCHMARK_PATH": directory,
+                    "LLMDBENCH_CICD_CMD_LOG": str(command_log),
+                    "LLMDBENCH_IS_DRY_RUN": dry_run,
+                    "LLMDBENCH_CICD_SCENARIO_DIR": "guides",
+                    "LLMDBENCH_CICD_SCENARIO": "wide-ep",
+                    "LLMDBENCH_CICD_REPO_PATH": directory,
+                    "LLMDBENCH_CICD_INFRA_PROVIDER": "gke",
+                    "LLMDBENCH_CICD_ACCELERATOR": "gpu",
+                    "LLMDBENCH_CICD_BACKEND": "vllm",
+                    "LLMDBENCH_CICD_DETECTED_MODEL": "Qwen/Qwen3-0.6B",
+                    "LLMDBENCH_CICD_KUSTOMIZE_STANDUP_TIMEOUT": "120",
+                    "LLMDBENCH_CICD_STANDUP_ATTEMPTS": "1",
+                    "LLMDBENCH_CICD_NS": "smoke",
+                    "LLMDBENCH_CICD_R": "pilot",
+                    "LLMDBENCH_MONITORING_ENABLED": "true",
+                    "LLMDBENCH_CICD_ALLOW_PRIVILEGED": "true",
+                    "LLMDBENCH_CICD_STANDUP_ENGINE": "lens",
+                }
+                subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", mocks + standup],
+                    env=env, check=True, capture_output=True, text=True,
+                )
+                invocations = calls.read_text().splitlines()
+                self.assertTrue(invocations[0].startswith(f"{verb} guides/wide-ep "))
+                self.assertIn("--allow-privileged", invocations[0].split())
+
+    def test_lens_teardown_skips_missing_inventory_and_preserves_errors(self):
+        pre_teardown = STEPS["guide_teardown"]["run"]
+        post_teardown = STEPS["guide_teardown_again"]["run"]
+        mocks = r'''
+kubectl() {
+    printf 'kubectl %s\n' "$*" >> "$CALLS"
+}
+llmd() {
+    printf 'llmd %s\n' "$*" >> "$CALLS"
+    if [[ "$1" == -o && "$3" == list ]]; then
+        if [[ "${LLMD_LIST_FAIL:-0}" -ne 0 ]]; then
+            return "${LLMD_LIST_FAIL}"
+        fi
+        if [[ -n "${LLMD_LIST_JSON:-}" ]]; then
+            echo "$LLMD_LIST_JSON"
+        else
+            echo '{"instances":[]}'
+        fi
+    elif [[ "$1" == teardown && "${LLMD_TEARDOWN_FAIL:-0}" -ne 0 ]]; then
+        return "${LLMD_TEARDOWN_FAIL}"
+    fi
+}
+'''
+        for step_name, script in [("guide_teardown", pre_teardown), ("guide_teardown_again", post_teardown)]:
+            with self.subTest(step=step_name, case="missing_inventory"), tempfile.TemporaryDirectory() as directory:
+                calls = Path(directory) / "calls"
+                env = {
+                    **os.environ,
+                    "CALLS": str(calls),
+                    "LLMDBENCH_IS_DRY_RUN": "false",
+                    "LLMDBENCH_CICD_CLEANUP": "true",
+                    "LLMDBENCH_CICD_NS": "smoke",
+                    "LLMDBENCH_CICD_R": "pilot",
+                    "LLMDBENCH_CICD_STANDUP_ENGINE": "lens",
+                    "LLMD_LIST_JSON": '{"instances":[{"instance":"other"}]}',
+                    **teardown_env(step_name),
+                }
+                subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", mocks + script],
+                    env=env, check=True, capture_output=True, text=True,
+                )
+                invocations = calls.read_text().splitlines()
+                self.assertEqual(invocations[0], "llmd -o json list --namespace smoke")
+                self.assertFalse(any(line.startswith("llmd teardown") for line in invocations))
+                self.assertTrue(any(line.startswith("kubectl -n smoke exec -i access-to-harness-data-workload-pvc") for line in invocations))
+
+            with self.subTest(step=step_name, case="list_error"), tempfile.TemporaryDirectory() as directory:
+                calls = Path(directory) / "calls"
+                env = {
+                    **os.environ,
+                    "CALLS": str(calls),
+                    "LLMDBENCH_IS_DRY_RUN": "false",
+                    "LLMDBENCH_CICD_CLEANUP": "true",
+                    "LLMDBENCH_CICD_NS": "smoke",
+                    "LLMDBENCH_CICD_R": "pilot",
+                    "LLMDBENCH_CICD_STANDUP_ENGINE": "lens",
+                    "LLMD_LIST_FAIL": "5",
+                    **teardown_env(step_name),
+                }
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", mocks + script],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 5)
+                if step_name == "guide_teardown_again":
+                    self.assertIn("kubectl -n smoke exec -i access-to-harness-data-workload-pvc", calls.read_text())
+
+        with self.subTest(case="missing_cli_post_teardown"), tempfile.TemporaryDirectory() as directory:
+            calls = Path(directory) / "calls"
+            kubectl_mock = 'kubectl() { printf "kubectl %s\\n" "$*" >> "$CALLS"; }\n'
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "CALLS": str(calls),
+                "LLMDBENCH_IS_DRY_RUN": "false",
+                "LLMDBENCH_CICD_CLEANUP": "true",
+                "LLMDBENCH_CICD_NS": "smoke",
+                "LLMDBENCH_CICD_R": "pilot",
+                "LLMDBENCH_CICD_STANDUP_ENGINE": "lens",
+                **teardown_env("guide_teardown_again"),
+            }
+            subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", kubectl_mock + post_teardown],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            self.assertIn("kubectl -n smoke exec -i access-to-harness-data-workload-pvc", calls.read_text())
+
+    def test_llmdbenchmark_standup_engine_lifecycle(self):
+        setup = STEPS["prereqs_setup_extrac_cli_parms_llmdbenchmark"]["run"]
+        pre_teardown = STEPS["guide_teardown"]["run"]
+        standup = STEPS["guide_standup"]["run"]
+        benchmark_run = render(STEPS["benchmark_run"]["run"], {
+            "inputs.standup_method": "kustomize",
+        })
+        post_teardown = STEPS["guide_teardown_again"]["run"]
+        mocks = r'''
+llmdbenchmark() {
+    printf 'llmdbenchmark %s\n' "$*" >> "$CALLS"
+}
+kubectl() { :; }
+llmd() {
+    printf 'llmd %s\n' "$*" >> "$CALLS"
+    return 99
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            github_env = path / "env"
+            calls = path / "calls"
+            command_log = path / "commands"
+            command_log.touch()
+            env = {
+                **os.environ,
+                "GITHUB_ENV": str(github_env),
+                "RUNNER_TEMP": directory,
+                "CALLS": str(calls),
+                "LLMDBENCH_CICD_BENCHMARK_PATH": directory,
+                "LLMDBENCH_CICD_CMD_LOG": str(command_log),
+                "LLMDBENCH_CICD_TARGET": "kind",
+                "LLMDBENCH_IS_DRY_RUN": "false",
+                "LLMDBENCH_CICD_METHOD": "kustomize",
+                "LLMDBENCH_CICD_SCENARIO_DIR": "guides",
+                "LLMDBENCH_CICD_SCENARIO": "optimized-baseline",
+                "LLMDBENCH_CICD_STANDUP_ATTEMPTS": "1",
+                "LLMDBENCH_CICD_NS": "smoke",
+                "LLMDBENCH_CICD_R": "pilot",
+                "LLMDBENCH_CICD_GATEWAY_CLASS": "istio",
+                "LLMDBENCH_CICD_CLEANUP": "true",
+                "LLMDBENCH_CICD_STANDUP_ENGINE": "llmdbenchmark",
+            }
+            for script, step_env in (
+                (setup, {}),
+                (pre_teardown, teardown_env("guide_teardown")),
+                (standup, {}),
+                (benchmark_run, {}),
+                (post_teardown, teardown_env("guide_teardown_again", ready=True)),
+            ):
+                subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", mocks + script],
+                    env={**env, **step_env}, check=True, capture_output=True, text=True,
+                )
+                env.update(line.split("=", 1) for line in github_env.read_text().splitlines())
+            invocations = calls.read_text().splitlines()
+            self.assertFalse(any(line.startswith("llmd ") for line in invocations))
+            self.assertEqual(len(invocations), 4)
+            self.assertIn(" teardown ", invocations[0])
+            self.assertIn(" standup ", invocations[1])
+            self.assertIn(" run ", invocations[2])
+            self.assertNotIn("--endpoint-url", invocations[2])
+            self.assertEqual(invocations[0], invocations[3])
+
+    def test_llmdbenchmark_teardown_guards_and_failure(self):
+        mocks = r'''
+llmdbenchmark() { printf 'benchmark %s\n' "$*"; return "$BENCHMARK_EXIT"; }
+kubectl() { echo pvc-cleanup; }
+'''
+        benchmark = (
+            "benchmark --spec guides/optimized-baseline-gpu --non-admin teardown --deep "
+            "--namespace smoke --release pilot --gateway-class istio --methods kustomize"
+        )
+        for step_name, dry_run, cleanup, cli_exit, expected_status, expected_calls in (
+            ("guide_teardown", "false", "true", 0, 0, [benchmark, "pvc-cleanup"]),
+            ("guide_teardown", "true", "true", 7, 0, []),
+            ("guide_teardown", "false", "false", 7, 7, [benchmark]),
+            ("guide_teardown_again", "true", "true", 7, 0, []),
+            ("guide_teardown_again", "false", "false", 7, 0, []),
+            ("guide_teardown_again", "false", "true", 7, 7, [benchmark, "pvc-cleanup"]),
+        ):
+            with self.subTest(step=step_name, dry_run=dry_run, cleanup=cleanup):
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", mocks + STEPS[step_name]["run"]],
+                    env={
+                        **os.environ,
+                        "BENCHMARK_EXIT": str(cli_exit),
+                        "LLMDBENCH_CICD_BENCHMARK_PATH": str(ROOT),
+                        "LLMDBENCH_CICD_STANDUP_ENGINE": "llmdbenchmark",
+                        "LLMDBENCH_IS_DRY_RUN": dry_run,
+                        "LLMDBENCH_CICD_CLEANUP": cleanup,
+                        "LLMDBENCH_CICD_SCENARIO_DIR": "guides",
+                        "LLMDBENCH_CICD_SCENARIO": "optimized-baseline/gpu",
+                        "LLMDBENCH_CICD_NS": "smoke",
+                        "LLMDBENCH_CICD_R": "pilot",
+                        "LLMDBENCH_CICD_GATEWAY_CLASS": "istio",
+                        "LLMDBENCH_CICD_METHOD": "kustomize",
+                        "LLMDBENCH_EXTRA_CMD": " --non-admin ",
+                        "LLMDBENCH_EXTRA_TEARDOWN_OPERATION_CMD": " --deep ",
+                        **teardown_env(step_name),
+                    },
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, expected_status, result.stderr)
+                self.assertEqual(
+                    [line for line in result.stdout.splitlines() if not line.startswith("###")],
+                    expected_calls,
+                )
+
+    def test_unsupported_standup_engine_fails(self):
+        for step_name in ("guide_teardown", "guide_standup", "guide_teardown_again"):
+            with self.subTest(step=step_name), tempfile.TemporaryDirectory() as directory:
+                step_env = (
+                    teardown_env(step_name, ready=True)
+                    if step_name in ("guide_teardown", "guide_teardown_again")
+                    else {}
+                )
+                env = {
+                    **os.environ,
+                    "LLMDBENCH_CICD_BENCHMARK_PATH": directory,
+                    "LLMDBENCH_CICD_STANDUP_ENGINE": "unknown-engine",
+                    "LLMDBENCH_CICD_CLEANUP": "true",
+                    "LLMDBENCH_IS_DRY_RUN": "false",
+                    "LLMDBENCH_CICD_NS": "smoke",
+                    "LLMDBENCH_CICD_R": "pilot",
+                    **step_env,
+                }
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", STEPS[step_name]["run"]],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Unsupported standup_engine: unknown-engine", result.stdout + result.stderr)
 
 
 class SetupTests(unittest.TestCase):
