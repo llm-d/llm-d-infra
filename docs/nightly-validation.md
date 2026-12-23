@@ -40,6 +40,11 @@ recovery fixes. Version 0.1.3 does not support this workflow.
 The wrapper uses the job's existing Kubernetes access and reaches the router from
 inside the cluster. No additional secrets or results bucket are required.
 
+Guide standup and teardown default to `standup_engine: llmdbenchmark`. Set
+`standup_engine: lens` to use Lens for those steps; `llmdbenchmark` still runs
+the performance benchmark. The guide teardown steps skip resource and request
+data cleanup when `dry_run: 'true'`.
+
 The step runs only for `kustomize`, after successful guide standup, outside dry-run
 mode, and while the job is not cancelled. It can still run after a failed benchmark.
 An unmapped scenario/overlay is reported as skipped. The versioned map owns coverage;
