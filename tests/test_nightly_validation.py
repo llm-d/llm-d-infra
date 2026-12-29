@@ -1,8 +1,10 @@
 """Exercise workflow shell and verdict handling without a cluster or GitHub writes."""
 
+import copy
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -362,6 +364,95 @@ SH
                 result, values = self.run_setup(LLMDV_VERSION=version)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(values, {})
+
+
+
+@unittest.skipUnless(shutil.which("yq") and shutil.which("kubectl"), "needs yq and kubectl")
+class ManifestOverrideTests(unittest.TestCase):
+    """The override step must reach the files an overlay is built from."""
+
+    SHARED = "guides/pd/modelserver/gpu/vllm/base"
+    OVERLAY = "guides/pd/sidecar/modelserver/gpu/vllm/gke"
+    UNUSED = "guides/pd/sidecar/modelserver/amd/vllm/base"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        role = {
+            "replicas": 1,
+            "leaderWorkerTemplate": {
+                "workerTemplate": {
+                    "spec": {"containers": [{"name": "m", "image": "i", "args": ["org/model"]}]}
+                }
+            },
+        }
+        self.dset = {
+            "apiVersion": "disaggregatedset.x-k8s.io/v1",
+            "kind": "DisaggregatedSet",
+            "metadata": {"name": "pd"},
+            "spec": {
+                "slices": 2,
+                "roles": [
+                    {"name": name, "spec": copy.deepcopy(role)}
+                    for name in ("prefill", "decode")
+                ],
+            },
+        }
+        self.write(f"{self.SHARED}/set.yaml", self.dset)
+        self.write(f"{self.SHARED}/kustomization.yaml", {"resources": ["set.yaml"]})
+        self.write(f"{self.UNUSED}/set.yaml", self.dset)
+        self.write(
+            f"{self.OVERLAY}/kustomization.yaml",
+            {"resources": ["../../../../../modelserver/gpu/vllm/base"]},
+        )
+
+    def write(self, name, doc):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(yaml.safe_dump(doc))
+
+    def load(self, name):
+        return yaml.safe_load((self.root / name).read_text())
+
+    def run_step(self):
+        env = {
+            **os.environ,
+            "GITHUB_ENV": str(self.root / "env"),
+            "LLMDBENCH_CICD_REPO_PATH": str(self.root),
+            "LLMDBENCH_CICD_SCENARIO_DIR": "guides",
+            "LLMDBENCH_CICD_SCENARIO": "pd/sidecar",
+            "LLMDBENCH_CICD_ACCELERATOR": "gpu",
+            "LLMDBENCH_CICD_BACKEND": "vllm",
+            "LLMDBENCH_CICD_CONNECTOR": "",
+            "LLMDBENCH_CICD_OFFLOADING_TARGET": "",
+            "LLMDBENCH_CICD_INFRA_PROVIDER": "gke",
+            "LLMDBENCH_CICD_PRIORITY_CLASS": "nightly",
+            "LLMDBENCH_CICD_DECODE_PODS": "3",
+            "LLMDBENCH_CICD_PREFILL_PODS": "2",
+        }
+        script = STEPS["prereqs_apply_overrides_to_kustomize_manifests"]["run"]
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_base_outside_the_guide_is_patched(self):
+        result = self.run_step()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        spec = self.load(f"{self.SHARED}/set.yaml")["spec"]
+        self.assertEqual(spec["slices"], 1)
+        self.assertEqual({r["name"]: r["spec"]["replicas"] for r in spec["roles"]}, {"prefill": 2, "decode": 3})
+        for role in spec["roles"]:
+            template = role["spec"]["leaderWorkerTemplate"]["workerTemplate"]
+            self.assertEqual(template["spec"]["priorityClassName"], "nightly")
+
+    def test_overlay_not_deployed_is_left_alone(self):
+        self.assertEqual(self.run_step().returncode, 0)
+        self.assertEqual(self.load(f"{self.UNUSED}/set.yaml"), self.dset)
 
 
 if __name__ == "__main__":

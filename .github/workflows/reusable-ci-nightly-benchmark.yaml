@@ -1030,12 +1030,35 @@ jobs:
             find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/optimized-baseline/modelserver/" -type f \( -name "patch-vllm.yaml" -o -name "patch-sglang.yaml" \) -exec sed -i "s/optimized-baseline/$LLMDBENCH_CICD_SCENARIO/g" {} \;
             find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/$LLMDBENCH_CICD_CONNECTOR/router/" -type f -name "*.yaml" -exec sed -i "s/optimized-baseline/$LLMDBENCH_CICD_SCENARIO/g" {} \;
           fi
+          # Patch the files the deployed overlay is built from, wherever they live. A guide can build on
+          # another directory's base (pd-disaggregation/sidecar on pd-disaggregation/modelserver), and
+          # searching only the guide's own modelserver/ silently skips it.
+          declare -A visited=()
+          manifests=()
+          collect_manifests() {
+            local path ref
+            path=$(realpath -e "$1" 2>/dev/null) || return 0
+            [[ -n "${visited[$path]:-}" ]] && return 0
+            visited[$path]=1
+            if [[ -f "$path" ]]; then
+              manifests+=("$path")
+              return 0
+            fi
+            while IFS= read -r ref; do
+              collect_manifests "$path/$ref"
+            done < <(yq -r '(.resources[], .components[], .patches[].path) | select(. != null)' "$path/kustomization.yaml")
+          }
+          collect_manifests "$LLMDBENCH_CICD_KUSTOMIZE_PATH"
+          if [[ ${#manifests[@]} -eq 0 ]]; then
+            echo "### ERROR: no manifests found from \"$LLMDBENCH_CICD_KUSTOMIZE_PATH\""
+            exit 1
+          fi
           echo "### Setting priority class \"$LLMDBENCH_CICD_PRIORITY_CLASS\" on scenario \"$LLMDBENCH_CICD_SCENARIO\""
           # Match on the manifest's kind rather than on a patch-<name>.yaml filename: guides that ship
           # whole resources instead of patches (e.g. wide-ep-lws, whose prefill/decode are
           # LeaderWorkerSets) were silently skipped, so their pods ran at priority 0 and could never
           # preempt (#1677). The pod template lives at a different path per kind.
-          find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/modelserver/" -type f \( -name "*.yaml" -o -name "*.yml" \) -print0 | \
+          find "${manifests[@]}" -type f \( -name "*.yaml" -o -name "*.yml" \) -print0 | \
           while IFS= read -r -d '' manifest; do
             kind=$(PC="$LLMDBENCH_CICD_PRIORITY_CLASS" yq -r 'select(documentIndex == 0) | .kind // ""' "$manifest" 2>/dev/null || echo "")
             case "$kind" in
@@ -1069,8 +1092,8 @@ jobs:
           if [[ $LLMDBENCH_CICD_DECODE_PODS != "auto" ]]; then
             echo "### Setting decode pods to \"$LLMDBENCH_CICD_DECODE_PODS\" on scenario \"$LLMDBENCH_CICD_SCENARIO\""
             for i in vllm sglang decode; do
-              find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/modelserver/" -type f -name "patch-$i.yaml" ! -exec grep -q "^kind: DisaggregatedSet" {} \; -exec yq ".spec.replicas=$LLMDBENCH_CICD_DECODE_PODS" -i {} \;
-              find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/modelserver/" -type f -name "patch-$i.yaml" ! -exec grep -q "^kind: DisaggregatedSet" {} \; -print -exec yq ".spec.replicas" {} \;
+              find "${manifests[@]}" -type f -name "patch-$i.yaml" ! -exec grep -q "^kind: DisaggregatedSet" {} \; -exec yq ".spec.replicas=$LLMDBENCH_CICD_DECODE_PODS" -i {} \;
+              find "${manifests[@]}" -type f -name "patch-$i.yaml" ! -exec grep -q "^kind: DisaggregatedSet" {} \; -print -exec yq ".spec.replicas" {} \;
             done
           fi
           if [[ $LLMDBENCH_CICD_PREFILL_PODS != "auto" ]]; then
@@ -1083,7 +1106,7 @@ jobs:
           # DisaggregatedSets keep replicas per role and per slice. The inputs mean pods in total, as
           # for Deployments, so an override also collapses the set to one slice.
           if [[ $LLMDBENCH_CICD_DECODE_PODS != "auto" || $LLMDBENCH_CICD_PREFILL_PODS != "auto" ]]; then
-            find "$LLMDBENCH_CICD_REPO_PATH/$LLMDBENCH_CICD_SCENARIO_DIR/$LLMDBENCH_CICD_SCENARIO/modelserver/" -type f \( -name "*.yaml" -o -name "*.yml" \) -print0 | \
+            find "${manifests[@]}" -type f \( -name "*.yaml" -o -name "*.yml" \) -print0 | \
             while IFS= read -r -d '' manifest; do
               [[ $(yq -r 'select(documentIndex == 0) | .kind // ""' "$manifest" 2>/dev/null) == "DisaggregatedSet" ]] || continue
               yq -i '.spec.slices = 1' "$manifest"
